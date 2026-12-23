@@ -14,6 +14,7 @@ extern "C"
 #include "IEncoder.hpp"
 #include "PidControl.hpp"
 #include "AnalogProcessor.hpp"
+#include "GateDriver.hpp"
 #include "SignalProcessing.hpp"
 
 namespace Common
@@ -69,7 +70,8 @@ namespace AppLayer
 					 AnalogProcessor& analogRef,
 					 Common::SystemData& systemDataRef,
 					 HardwareLayer::IEncoder& rotorEncoderRef,
-					 HardwareLayer::IEncoder& quadEncoderRef);
+					 HardwareLayer::IEncoder& quadEncoderRef,
+					 HardwareLayer::GateDriver& gateDriverRef);
 
 		void SetDcMotor(int16_t duty);
 		Common::ErrorType SetArmed(bool isArmed);
@@ -108,12 +110,13 @@ namespace AppLayer
 		TaskHandle_t taskHandle;
 		TaskHandle_t encoderTaskHandle;
 		HardwareLayer::MotorPwm& motorPwm;
+		HardwareLayer::GateDriver& gateDriver;
 		AnalogProcessor& analog;
 		HardwareLayer::IEncoder& rotorEncoder;
 		HardwareLayer::IEncoder& quadEncoder;
 		Common::SystemData& systemData;
 		Common::MotorMode mode;
-		bool armed = true;
+		bool armed = false;
 		class SystemError* systemError = nullptr;
 		
 		ElectricalAngle electricalAngle;

@@ -62,8 +62,10 @@ MotorControl::MotorControl(HardwareLayer::MotorPwm& motorPwmRef,
 						   AnalogProcessor& analogRef,
 						   Common::SystemData& systemDataRef,
 						   HardwareLayer::IEncoder& rotorEncoderRef,
-						   HardwareLayer::IEncoder& quadEncoderRef)
+						   HardwareLayer::IEncoder& quadEncoderRef,
+						   HardwareLayer::GateDriver& gateDriverRef)
 : motorPwm(motorPwmRef)
+, gateDriver(gateDriverRef)
 , analog(analogRef)
 , systemData(systemDataRef)
 , rotorEncoder(rotorEncoderRef)
@@ -74,8 +76,9 @@ MotorControl::MotorControl(HardwareLayer::MotorPwm& motorPwmRef,
 }
 void MotorControl::Init()
 {
-	// App construction loads flash configuration after MotorControl construction.
+	// Preserve the driver's boot state for current-offset calibration.
 	armed = false;
+	// App construction loads flash configuration after MotorControl construction.
 	SetControllerParameters();
 	CalculateMotorParameters();
 
@@ -96,23 +99,36 @@ void MotorControl::CalculateMotorParameters()
 
 Common::ErrorType MotorControl::SetArmed(bool isArmed)
 {
+	taskENTER_CRITICAL();
+	Common::ErrorType result = Common::ErrorType::OK;
 	if (isArmed && systemError != nullptr && systemError->HasError())
 	{
-		armed = false;
-		return Common::ErrorType::UNDER_VOLTAGE;
+		isArmed = false;
+		result = Common::ErrorType::UNDER_VOLTAGE;
 	}
+#if defined(GATE_DRIVER_DRV8316R)
+	if (isArmed && !armed)
+	{
+		// Do not re-enable the bridge with duty values left over from before disarming.
+		motorPwm.SetPwmChannel1Duty(0);
+		motorPwm.SetPwmChannel2Duty(0);
+		motorPwm.SetPwmChannel3Duty(0);
+	}
+	gateDriver.SetEnabled(isArmed);
+#endif
 	armed = isArmed;
 	if (isArmed && systemData.configurationData.controlMode ==
 		static_cast<uint32_t>(Common::CONTROLLER_TYPE::POSITION))
 	{
 		positionCmd = multiturn;
 	}
-	return Common::ErrorType::OK;
+	taskEXIT_CRITICAL();
+	return result;
 }
 
 Common::ErrorType MotorControl::DisarmAndClearErrors()
 {
-	armed = false;
+	SetArmed(false);
 	if (systemError != nullptr)
 	{
 		systemError->ClearError();
@@ -315,7 +331,7 @@ void MotorControl::MotorControlTask(void *argument)
 
 			if (objectHandle->systemError != nullptr && objectHandle->systemError->HasError())
 			{
-				objectHandle->armed = false;
+				objectHandle->SetArmed(false);
 			}
 
 			objectHandle->angleInRadians = objectHandle->RotorAngleInCountsToElectricalAngleInRadians(rotorPositionCounts,
@@ -417,12 +433,9 @@ void MotorControl::MotorControlTask(void *argument)
 
 				if(controlMode >= (uint8_t) Common::CONTROLLER_TYPE::TORQUE)
 				{
-					auto torqueCommand = objectHandle->torqueCommand;
+					// Torque inversion here !!!
+					auto torqueCommand = -objectHandle->torqueCommand;
 
-					if(objectHandle->systemData.configurationData.inverseTorque)
-					{
-						torqueCommand = -torqueCommand;
-					}
 					objectHandle->parkValues = objectHandle->TorqueLoop(torqueCommand,
 							objectHandle->angleInRadians,
 							objectHandle->phaseCurrents);
@@ -648,8 +661,16 @@ void MotorControl::UpdateSVPWM(float v_alpha, float v_beta)
 
     if(armed == true)
     {
-    	motorPwm.SetPwmChannel1Duty((uint16_t)(da * (float)Common::MOTOR_PWM_MAX_CNT));
-    	motorPwm.SetPwmChannel3Duty((uint16_t)(db * (float)Common::MOTOR_PWM_MAX_CNT));
+		if(systemData.configurationData.inverseTorque)
+		{
+			motorPwm.SetPwmChannel1Duty((uint16_t)(db * (float)Common::MOTOR_PWM_MAX_CNT));
+    		motorPwm.SetPwmChannel3Duty((uint16_t)(da * (float)Common::MOTOR_PWM_MAX_CNT));
+		}
+    	else
+		{
+			motorPwm.SetPwmChannel1Duty((uint16_t)(da * (float)Common::MOTOR_PWM_MAX_CNT));
+    		motorPwm.SetPwmChannel3Duty((uint16_t)(db * (float)Common::MOTOR_PWM_MAX_CNT));
+		}
     	motorPwm.SetPwmChannel2Duty((uint16_t)(dc * (float)Common::MOTOR_PWM_MAX_CNT));
     }
     else

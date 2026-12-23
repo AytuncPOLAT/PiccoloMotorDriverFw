@@ -1,14 +1,31 @@
 #include "DRV8316R_SpiDriver.hpp"
+#include "BoardConfig/BoardConfig.h"
 #include "DebugPrint.hpp"
 
 Drv8316rSpiDriver::Drv8316rSpiDriver(HardwareLayer::SpiBus& spiBusRef)
 : spiBus(spiBusRef)
 {
+	BOARD_ENABLE_GPIO_PORT_CLOCKS();
+	HAL_GPIO_WritePin(BOARD_GATE_DRIVER_ANALOG_REF_PORT, BOARD_GATE_DRIVER_ANALOG_REF_PIN, GPIO_PIN_SET);
+
+	GPIO_InitTypeDef gpio = {0};
+	gpio.Pin = BOARD_GATE_DRIVER_ANALOG_REF_PIN;
+	gpio.Mode = GPIO_MODE_OUTPUT_PP;
+	gpio.Pull = GPIO_NOPULL;
+	gpio.Speed = GPIO_SPEED_FREQ_LOW;
+	HAL_GPIO_Init(BOARD_GATE_DRIVER_ANALOG_REF_PORT, &gpio);
 }
 
 void Drv8316rSpiDriver::Init()
 {
+	SetEnabled(true);
 	spiBus.Init();
+}
+
+void Drv8316rSpiDriver::SetEnabled(bool enabled)
+{
+	HAL_GPIO_WritePin(BOARD_GATE_DRIVER_ENABLE_PORT, BOARD_GATE_DRIVER_ENABLE_PIN,
+		enabled ? GPIO_PIN_RESET : GPIO_PIN_SET);
 }
 
 bool Drv8316rSpiDriver::Configure()

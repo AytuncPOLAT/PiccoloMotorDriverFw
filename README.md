@@ -34,6 +34,10 @@ cmake --build --preset Release-Piccolo2
 The build directory contains both `PiccoloMotorDriver.elf` and
 `PiccoloMotorDriver.hex`.
 
+Release builds retain DWARF debug symbols while keeping size optimization
+enabled. If optimization makes a variable unavailable during debugging, build
+with the `Debug` preset instead.
+
 3. Run the GUI (optional):
 
 ```
@@ -45,10 +49,31 @@ Notes:
 - `flash.sh` wraps the platform-specific flashing steps; run with appropriate permissions.
 - See `CMakePresets.json` for build configuration and targets.
 - Piccolo2 uses the DRV8353S, 5 mΩ shunts, and the 47 kΩ / 1 kΩ supply divider
-  from the KiCad schematic. PiccoloZero uses the DRV8316R but cannot be built
-  until its pinout and electrical values are defined.
+  from the KiCad schematic. PiccoloZero copies Piccolo2's pin mapping and supply
+  divider, with the DRV8316R's integrated current sensing and no external shunts.
+  Build it using
+  `cmake --preset Release -B build/Release-PiccoloZero -DBOARD=PiccoloZero`
+  followed by `cmake --build build/Release-PiccoloZero`.
 
 ## Motor control startup
+On PiccoloZero, the DRV8316R constructor configures PC1 as a push-pull output
+driven high to supply its VREF_ILIM analog reference.
+The DRV8316R starts enabled with PB11/DRVOFF low so startup current-offset
+calibration runs with the driver enabled. Motor control starts logically disarmed,
+with zero PWM compare values; this is not a high-impedance bridge state.
+The driver remains enabled until an explicit disarm or firmware error drives
+DRVOFF high. Arming drives DRVOFF low. This does not change nSLEEP, which remains
+high. PWM duties are cleared before enabling the bridge on each arm transition.
+Piccolo2's gate-enable behavior is unchanged.
+
+PiccoloZero converts current-sense voltages to amperes using a fixed 1.2 V/A
+sensitivity matching the DRV8316R's startup gain setting. Changing that gain
+requires updating the conversion; automatic gain tracking is not implemented.
+Offset calibration and filtering are unchanged. This replaces PiccoloZero's
+legacy shunt-based scaling, so existing current-loop PID settings and torque
+command scaling need review before operating a motor. Piccolo2's current
+conversion is unchanged.
+
 Motor initialization applies the configuration loaded from flash (or the defaults
 on first boot) to all PID controllers before creating the motor control task.
 No PID write from PiccoloGui is required after a reboot. GUI configuration writes

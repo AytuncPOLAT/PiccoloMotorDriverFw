@@ -30,6 +30,7 @@ class Drv8316rSpiDriver
 public:
 	explicit Drv8316rSpiDriver(HardwareLayer::SpiBus& spiBusRef);
 	void Init();
+	void SetEnabled(bool enabled);
 
 	// Startup register configuration (unlock, CSA gain, OCP).
 	bool Configure();

@@ -21,15 +21,15 @@ endif()
 # Set the project name
 set(CMAKE_PROJECT_NAME PiccoloMotorDriver)
 
-# Select the PCB-specific firmware profile. PiccoloZero is intentionally
-# unavailable until its pinout and electrical values are defined.
+# Select the PCB-specific firmware profile.
 set(BOARD "Piccolo2" CACHE STRING "PCB profile: Piccolo2 or PiccoloZero")
 set_property(CACHE BOARD PROPERTY STRINGS Piccolo2 PiccoloZero)
 if(BOARD STREQUAL "Piccolo2")
     set(BOARD_COMPILE_DEFINITION BOARD_PICCOLO2)
     set(BOARD_GATE_DRIVER "DRV8353S")
 elseif(BOARD STREQUAL "PiccoloZero")
-    message(FATAL_ERROR "PiccoloZero profile is incomplete; provide its pinout and electrical values")
+    set(BOARD_COMPILE_DEFINITION BOARD_PICCOLOZERO)
+    set(BOARD_GATE_DRIVER "DRV8316R")
 else()
     message(FATAL_ERROR "Unsupported BOARD '${BOARD}'. Select Piccolo2 or PiccoloZero.")
 endif()

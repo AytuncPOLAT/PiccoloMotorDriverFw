@@ -5,8 +5,10 @@ using namespace AppLayer;
 
 namespace
 {
+#if defined(GATE_DRIVER_DRV8353S)
 	static_assert(BOARD_SHUNT_RESISTOR_OHMS > 0.0f,
 		"Board shunt resistance must be positive");
+#endif
 	static_assert(BOARD_SUPPLY_DIVIDER_LOW_SIDE_OHMS > 0U &&
 		BOARD_SUPPLY_DIVIDER_HIGH_SIDE_OHMS > 0U,
 		"Board supply divider resistances must be positive");
@@ -89,11 +91,16 @@ float AnalogProcessor::GetBusVoltage()
 float AnalogProcessor::GetPhaseCurrent(uint8_t channel)
 {
 	float currentInAmps = 0.0;
+#if defined(GATE_DRIVER_DRV8316R)
+	// Fixed 1.2 V/A sensitivity for the gain selected by DRV8316R SetCurr2().
+	constexpr float ampsPerCount = Common::MILLIVOLTS_PER_COUNT;
+#elif defined(GATE_DRIVER_DRV8353S)
 	float ampsPerCount = (Common::MILLIVOLTS_PER_COUNT /
-		(BOARD_SHUNT_RESISTOR_OHMS * 20.0f)) / 1000.0;
-#if defined(GATE_DRIVER_DRV8353S)
+		(BOARD_SHUNT_RESISTOR_OHMS * 20.0f)) / 10.0;
 	// Preserve the existing 20 V/V calibration when the hardware gain changes.
 	ampsPerCount *= 20.0f / drv.GetCsaGainVoltsPerVolt();
+#else
+#error "Unsupported gate driver current-sense conversion"
 #endif
 
 	switch (channel)
