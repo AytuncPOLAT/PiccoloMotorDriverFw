@@ -155,6 +155,20 @@ SECTIONS
     __bss_end__ = _ebss;
   } >RAM_D1
 
+  /* DMA buffers. RAM_D2 is configured as non-cacheable by MPU_Config(). */
+  .dma_buffer (NOLOAD) :
+  {
+    . = ALIGN(32);
+    __dma_buffer_start = .;
+    *(.dma_buffer)
+    *(.dma_buffer*)
+    . = ALIGN(32);
+    __dma_buffer_end = .;
+  } >RAM_D2
+
+  ASSERT(ORIGIN(RAM_D2) == 0x30000000 && LENGTH(RAM_D2) == 32K,
+         "MPU_Config() non-cacheable region must match RAM_D2")
+
   /* User_heap_stack section, used to check that there is enough RAM left */
   ._user_heap_stack :
   {

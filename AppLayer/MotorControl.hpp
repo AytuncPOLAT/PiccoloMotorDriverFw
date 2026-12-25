@@ -16,6 +16,7 @@ extern "C"
 #include "AnalogProcessor.hpp"
 #include "GateDriver.hpp"
 #include "SignalProcessing.hpp"
+#include "ImpedanceControl.hpp"
 
 namespace Common
 {
@@ -82,6 +83,7 @@ namespace AppLayer
 		void SetCoggingTorqueMean(int32_t mean);
 		void OnIndexPulseCallBack();
 		void SetSystemError(class SystemError* errorPtr);
+		ImpedanceController& GetImpedanceController() { return impedance; }
 
 	private:
 		void CheckConfigUpdates();
@@ -116,7 +118,6 @@ namespace AppLayer
 		HardwareLayer::IEncoder& quadEncoder;
 		Common::SystemData& systemData;
 		Common::MotorMode mode;
-		bool armed = false;
 		class SystemError* systemError = nullptr;
 		
 		ElectricalAngle electricalAngle;
@@ -127,6 +128,7 @@ namespace AppLayer
 		LowPassFilter positionCommandFilter;
 		LowPassFilter parkDFilter;
 		LowPassFilter parkQFilter;
+		ImpedanceController impedance;
 
 		// Debug monitor variables
 		float busVoltage;

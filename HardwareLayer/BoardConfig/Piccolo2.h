@@ -1,6 +1,8 @@
 #ifndef HARDWARE_LAYER_BOARD_CONFIG_PICCOLO2_H
 #define HARDWARE_LAYER_BOARD_CONFIG_PICCOLO2_H
 
+#define GEARBOX_REDUCTION_RATIO 16
+
 /* Pin and signal assignments follow the Piccolo2 KiCad schematic. */
 #define BOARD_NAME "Piccolo2"
 #define BOARD_PROFILE_COMPLETE 1
@@ -144,10 +146,10 @@
 #define BOARD_ADC_DEBUG_PIN GPIO_PIN_9
 
 /* Activity outputs present on the board, not currently used by firmware. */
-#define BOARD_CAN_ACTIVITY_PORT GPIOE
-#define BOARD_CAN_ACTIVITY_PIN GPIO_PIN_14
-#define BOARD_RS485_ACTIVITY_PORT GPIOE
-#define BOARD_RS485_ACTIVITY_PIN GPIO_PIN_15
+#define BOARD_CAN_ACTIVITY_TX_PORT GPIOE
+#define BOARD_CAN_ACTIVITY_TX_PIN GPIO_PIN_14
+#define BOARD_CAN_ACTIVITY_RX_PORT GPIOE
+#define BOARD_CAN_ACTIVITY_RX_PIN GPIO_PIN_15
 
 /* Status LEDs. */
 #define BOARD_STATUS_PING_PORT GPIOE

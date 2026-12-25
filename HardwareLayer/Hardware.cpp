@@ -19,9 +19,11 @@ void Hardware::SystemClockConfig(void)
 	 */
 	HAL_PWREx_ConfigSupply(PWR_LDO_SUPPLY);
 
-	/** Configure the main internal regulator output voltage
+	/** Configure the main internal regulator output voltage.
+	 * SYSCLK is 400 MHz (HSE 25 MHz / 5 * 80), which requires VOS1; VOS3 is limited to ~170 MHz
+	 * and causes corrupted flash fetches once the caches are enabled.
 	 */
-	__HAL_PWR_VOLTAGESCALING_CONFIG(PWR_REGULATOR_VOLTAGE_SCALE3);
+	__HAL_PWR_VOLTAGESCALING_CONFIG(PWR_REGULATOR_VOLTAGE_SCALE1);
 
 	while (!__HAL_PWR_GET_FLAG(PWR_FLAG_VOSRDY))
 	{
@@ -42,7 +44,7 @@ void Hardware::SystemClockConfig(void)
 	RCC_OscInitStruct.PLL.PLLP = 1;
 	RCC_OscInitStruct.PLL.PLLQ = 4;
 	RCC_OscInitStruct.PLL.PLLR = 1;
-	RCC_OscInitStruct.PLL.PLLRGE = RCC_PLL1VCIRANGE_0;
+	RCC_OscInitStruct.PLL.PLLRGE = RCC_PLL1VCIRANGE_2; // 5 MHz PLL input: 4-8 MHz range
 	RCC_OscInitStruct.PLL.PLLVCOSEL = RCC_PLL1VCOMEDIUM;
 	RCC_OscInitStruct.PLL.PLLFRACN = 0;
 	if (HAL_RCC_OscConfig(&RCC_OscInitStruct) != HAL_OK)
@@ -61,7 +63,7 @@ void Hardware::SystemClockConfig(void)
 	RCC_ClkInitStruct.APB2CLKDivider = RCC_APB2_DIV1;
 	RCC_ClkInitStruct.APB4CLKDivider = RCC_APB4_DIV1;
 
-	if (HAL_RCC_ClockConfig(&RCC_ClkInitStruct, FLASH_LATENCY_1) != HAL_OK)
+	if (HAL_RCC_ClockConfig(&RCC_ClkInitStruct, FLASH_LATENCY_2) != HAL_OK)
 	{
 		Error_Handler();
 	}

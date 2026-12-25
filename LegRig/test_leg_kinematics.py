@@ -86,5 +86,35 @@ class ConfigTest(unittest.TestCase):
         self.assertEqual(loaded.to_dict(), cfg.to_dict())
 
 
+class GamepadJogTest(unittest.TestCase):
+    def test_stick_and_trigger_mapping(self):
+        from types import SimpleNamespace
+        from leg_motion import gamepad_foot_velocity
+        state = SimpleNamespace(lx=1.0, ly=0.5, lt=0.0, rt=1.0)
+        self.assertEqual(gamepad_foot_velocity(state, 100.0), (50.0, -100.0, -100.0))
+        state = SimpleNamespace(lx=0.0, ly=0.0, lt=0.25, rt=0.0)
+        self.assertEqual(gamepad_foot_velocity(state, 100.0), (0.0, 0.0, 25.0))
+
+    def test_jog_stops_at_workspace_boundary_and_can_back_out(self):
+        import tkinter as tk
+        import leg_rig
+        root = tk.Tk()
+        self.addCleanup(root.destroy)
+        app = leg_rig.LegRigApp(root)
+        app.gamepad.poll = lambda: None
+        app.cfg = RigConfig()
+        app.go_home()
+        for _ in range(200):
+            app.jog_foot((0.0, 0.0, -10.0))
+        self.assertTrue(app.reachable)
+        z_at_limit = app.target[2]
+        self.assertLess(z_at_limit, RigConfig().home_foot[2])
+        app.jog_foot((0.0, 0.0, -10.0))
+        self.assertAlmostEqual(app.target[2], z_at_limit)
+        app.jog_foot((0.0, 0.0, 10.0))
+        self.assertAlmostEqual(app.target[2], z_at_limit + 10.0)
+        self.assertTrue(app.reachable)
+
+
 if __name__ == "__main__":
     unittest.main()

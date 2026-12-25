@@ -1,5 +1,6 @@
 #include "AS5047_Driver.hpp"
 #include "BoardConfig/BoardConfig.h"
+#include "DmaMemory.hpp"
 
 using namespace HardwareLayer;
 
@@ -7,6 +8,8 @@ namespace
 {
 	constexpr uint16_t ADDR_ANGLECOM = 0x3FFF;
 	AS5047* as5047ptr;
+	DMA_BUFFER volatile uint16_t dmaTxBuf;
+	DMA_BUFFER volatile uint16_t dmaRxBuf;
 }
 
 extern "C"
@@ -206,7 +209,7 @@ void AS5047::OnTransferComplete()
 
 int AS5047::GetPosition_Async()
 {
-	return directionInverted ? ((16384 - position) & 0x3FFF) : position;
+	return position;
 }
 
 uint16_t AS5047::SPI_Read(uint16_t address)
@@ -253,8 +256,7 @@ int AS5047::GetMultiTurnPosition()
 	}
 
 	oldPosMultiTurn = position;
-	const int multiTurnPosition = multiTurnRev * 16384 + position;
-	return directionInverted ? -multiTurnPosition : multiTurnPosition;
+	return multiTurnRev * 16384 + position;
 }
 
 float AS5047::GetRotorAngleInRadians()
@@ -269,11 +271,6 @@ float AS5047::GetRotorAngleInRadians()
 void AS5047::SetRotorEncoderOffset(int16_t newOffset)
 {
 	offset = newOffset;
-}
-
-void AS5047::SetDirectionInverted(bool inverted)
-{
-	directionInverted = inverted;
 }
 
 void AS5047::Reset()
@@ -294,7 +291,7 @@ int AS5047::GetSpeed()
 	oldPosition = reducedPos;
 
 	//return (int)speedFilter.Update((float)speed);
-	return directionInverted ? -static_cast<int>(speed) : speed;
+	return speed;
 
 }
 

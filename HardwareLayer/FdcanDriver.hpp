@@ -30,7 +30,6 @@ namespace HardwareLayer
         Common::ICallback::GenericCallback* callbackHandle = nullptr;
 
     private:
-        FDCAN_TxHeaderTypeDef TxHeader;
         FDCAN_FilterTypeDef sFilterConfig;
 
         uint8_t filterIndex = 0;

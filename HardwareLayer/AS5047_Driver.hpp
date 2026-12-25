@@ -18,7 +18,6 @@ namespace HardwareLayer
 		int GetPosition() override;
 		float GetRotorAngleInRadians() override;
 		void SetRotorEncoderOffset(int16_t newOffset) override;
-		void SetDirectionInverted(bool inverted) override;
 		int GetSpeed() override;
 		int GetMultiTurnPosition() override;
 		void RegisterOnIndexPulseCallback(Callback* callback) override;
@@ -35,7 +34,6 @@ namespace HardwareLayer
 
 	private:
 		int16_t offset;
-		bool directionInverted = false;
 		int position;
 		int oldPosMultiTurn;
 		int multiTurnRev = 0;
@@ -47,9 +45,6 @@ namespace HardwareLayer
 
 		uint16_t SPI_Read(uint16_t address);
 		void DMA_Init();
-
-	    volatile uint16_t dmaTxBuf;
-	    volatile uint16_t dmaRxBuf;
 
 	    volatile bool dmaTransferDone = false;
 	};

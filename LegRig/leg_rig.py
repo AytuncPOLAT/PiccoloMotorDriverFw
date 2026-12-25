@@ -14,12 +14,14 @@ import numpy as np
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
+sys.path.insert(1, os.path.join(HERE, "..", "PiccoloGuiPy"))
 
+from gamepad import Gamepad  # noqa: E402
 from leg_config import JOINT_NAMES, RigConfig  # noqa: E402
 from leg_kinematics import (actuator_to_joint_angles, angle_to_counts, counts_to_angle,  # noqa: E402
                             forward_kinematics, inverse_kinematics, joint_to_actuator_angles,
                             joint_to_actuator_torques, static_joint_torques)
-from leg_motion import PATTERNS, pattern_offset, pattern_path  # noqa: E402
+from leg_motion import PATTERNS, gamepad_foot_velocity, pattern_offset, pattern_path  # noqa: E402
 from leg_view import LegView  # noqa: E402
 
 try:
@@ -160,6 +162,9 @@ class LegRigApp:
         self._dirty = True
         self._last_draw = 0.0
         self._last_tick = time.monotonic()
+        self.gamepad = Gamepad()
+        self._pad_buttons = frozenset()
+        self._pad_text = None
 
         root.title("Piccolo Leg Rig")
         root.geometry("1500x920")
@@ -313,6 +318,21 @@ class LegRigApp:
             spin.bind("<Return>", lambda _e: self._mark_dirty())
         self.pattern_button = ttk.Button(motion, text="\u25b6  Start pattern", command=self.toggle_pattern)
         self.pattern_button.grid(row=3, column=0, columnspan=4, sticky="ew", pady=(6, 0))
+
+        pad = ttk.LabelFrame(tab, text="Gamepad  (F710, switch on X)", padding=6)
+        pad.grid(row=3, column=0, sticky="ew", pady=(8, 0))
+        self.pad_enabled_var = tk.BooleanVar(value=True)
+        ttk.Checkbutton(pad, text="Enable", variable=self.pad_enabled_var).grid(row=0, column=0, sticky="w")
+        ttk.Label(pad, text="Speed").grid(row=0, column=1, sticky="e", padx=(12, 4))
+        self.pad_speed_var = tk.StringVar(value="100")
+        ttk.Spinbox(pad, from_=5, to=500, increment=5, textvariable=self.pad_speed_var, width=6).grid(
+            row=0, column=2, sticky="w")
+        ttk.Label(pad, text="mm/s").grid(row=0, column=3, sticky="w", padx=4)
+        self.pad_status = ttk.Label(pad, text="", style="Muted.TLabel")
+        self.pad_status.grid(row=0, column=4, sticky="w", padx=(12, 0))
+        ttk.Label(pad, style="Muted.TLabel",
+                  text="L-stick: X/Y   RT: push down   LT: pull up   Y: home   B: stop+disarm").grid(
+            row=1, column=0, columnspan=5, sticky="w", pady=(4, 0))
 
     def _build_geometry_tab(self, notebook):
         tab = ttk.Frame(notebook, padding=8)
@@ -901,6 +921,7 @@ class LegRigApp:
         dt = now - self._last_tick
         self._last_tick = now
         self._drain_link_events()
+        self._poll_gamepad(min(dt, 0.1))
 
         if self.pattern_running:
             params = self._pattern_params()
@@ -925,6 +946,53 @@ class LegRigApp:
             self._redraw()
             self._last_draw = now
         self._tick_id = self.root.after(TICK_MS, self._tick)
+
+    def _poll_gamepad(self, dt):
+        enabled = self.pad_enabled_var.get()
+        state = self.gamepad.poll() if enabled else None
+        if not enabled:
+            text = "Disabled"
+        elif not self.gamepad.available:
+            text = "XInput not available on this system"
+        elif state is None:
+            text = "No gamepad connected"
+        else:
+            text = "Connected"
+        if text != self._pad_text:
+            self._pad_text = text
+            self.pad_status.configure(text=text)
+
+        buttons = state.buttons if state else frozenset()
+        pressed = buttons - self._pad_buttons
+        self._pad_buttons = buttons
+        if "B" in pressed:
+            self.emergency_stop()
+        if "Y" in pressed:
+            self.go_home()
+
+        try:
+            speed = max(0.0, float(self.pad_speed_var.get()))
+        except ValueError:
+            speed = 0.0
+        velocity = np.array(gamepad_foot_velocity(state, speed))
+        if np.any(velocity):
+            self.jog_foot(velocity * dt)
+
+    def jog_foot(self, delta):
+        """Move the foot target by delta (mm). Steps that leave the workspace are dropped, but the
+        remaining axes still move so the foot slides along the boundary."""
+        delta = np.asarray(delta, dtype=float)
+        if self.pattern_running:
+            self.pattern_centre = self.pattern_centre + delta
+            return
+        candidates = [delta] + [np.where(np.arange(3) == i, delta, 0.0) for i in range(3) if delta[i]]
+        for step in candidates:
+            target = self.target + step
+            result = inverse_kinematics(target, self.cfg.geometry)
+            _q, limited = self._clamp_to_limits(result.q)
+            if (result.reachable and not limited) or not self.reachable:
+                self.solve_target(target)
+                return
 
     def _drain_link_events(self):
         if self.link is None:

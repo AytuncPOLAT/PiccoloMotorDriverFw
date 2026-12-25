@@ -314,6 +314,7 @@ static int8_t CDC_TransmitCplt_HS(uint8_t *Buf, uint32_t *Len, uint8_t epnum)
 	UNUSED(Buf);
 	UNUSED(Len);
 	UNUSED(epnum);
+	USB_CDC_TxCompleteHandler();
 	/* USER CODE END 14 */
 	return result;
 }

@@ -51,6 +51,7 @@ extern "C" {
 
 void HAL_TIM_MspPostInit(TIM_HandleTypeDef *htim);
 void USB_CDC_RxHandler(uint8_t*, uint32_t);
+void USB_CDC_TxCompleteHandler(void);
 
 /* Exported functions prototypes ---------------------------------------------*/
 void Error_Handler(void);

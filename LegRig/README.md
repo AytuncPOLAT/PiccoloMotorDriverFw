@@ -31,6 +31,12 @@ Requires `numpy`, `matplotlib` and `pyserial`. The serial protocol code is reuse
    commanded pose, ARM asks for confirmation first. **STOP / Esc** stops streaming and disarms all drivers.
 4. Move the foot with the X/Y/Z sliders (IK) or the joints directly (FK), or run a motion pattern
    (step cycle, circle, squat, side sway).
+5. **Gamepad** (Logitech F710 with its switch on **X**, Windows XInput; reader shared with
+   `../PiccoloGuiPy/gamepad.py`): the left stick moves the foot in x/y, the right trigger pushes the foot down,
+   the left trigger pulls it up. Speed is proportional to the deflection (Target tab → Gamepad → Speed, mm/s
+   at full deflection). Steps that would leave the reachable workspace or joint limits are dropped. While a
+   pattern runs, the pad moves the pattern centre. **Y** = home pose, **B** = stop streaming + disarm.
 
-The Impedance tab is a placeholder: the firmware has no impedance mode yet, so the rig streams position
-targets for now.
+The Impedance tab is a placeholder: the firmware has a joint impedance mode (control mode 7), but LegRig
+does not use it yet and streams position targets for now. Use the PiccoloGui Jog → Impedance tab to try
+impedance on a single joint.

@@ -3,7 +3,6 @@
 
 #include "SystemData.hpp"
 #include "AnalogProcessor.hpp"
-#include "IEncoder.hpp"
 
 namespace AppLayer
 {
@@ -11,8 +10,7 @@ namespace AppLayer
 class Telemetry
 {
 public:
-	Telemetry(Common::SystemData &systemDataRef, AnalogProcessor &analogProcessorRef,
-			 HardwareLayer::IEncoder &rotorEncoderRef);
+	Telemetry(Common::SystemData &systemDataRef, AnalogProcessor &analogProcessorRef);
 	void Init();
 
 private:
@@ -20,7 +18,6 @@ private:
 
 	Common::SystemData &systemData;
 	AnalogProcessor &analogProcessor;
-	HardwareLayer::IEncoder &rotorEncoder;
 };
 
 } // namespace AppLayer

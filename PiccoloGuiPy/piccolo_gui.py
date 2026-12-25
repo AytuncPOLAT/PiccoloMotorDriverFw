@@ -48,7 +48,7 @@ class PiccoloApp:
         self._last_slow = 0.0
         self._last_fast = 0.0
         self._last_ui_refresh = 0.0
-        self._last_bus_voltage = 0.0
+        self._status_address = None
         self._last_encoder = 0.0
         self._last_speed = 0.0
         self._last_torque = 0.0
@@ -169,17 +169,25 @@ class PiccoloApp:
         self.worker.process_results()
         self._drain_logs()
         self.torque_calibration.tick()
+        self.jog.impedance.tick(now)
 
         connected = self.serial.is_connected
         if connected != self._was_connected:
             self._was_connected = connected
             self.connection.update_status()
 
+        address = self.device_address() if connected else None
+        if address != self._status_address:
+            self._status_address = address
+            self._last_slow = 0.0
+            self.telemetry_panel.set_driver_status(None)
+
         if connected:
             if not self._poll_busy and now - self._last_line_poll >= LINE_POLL_INTERVAL_S:
                 self._last_line_poll = now
                 self._poll_busy = True
                 self.worker.submit(self.serial.poll_lines, self._on_lines, self._on_poll_error)
+            self._poll_driver_status(now, address)
             if self.telemetry_panel.auto_refresh:
                 self._auto_refresh(now)
 
@@ -212,7 +220,8 @@ class PiccoloApp:
             if values is None:
                 continue
             encoder, speed, torque, bus, pwm, drv_temp, mot_temp = values
-            self.telemetry.push(self._elapsed(), speed=speed, current=0.0, position=0.0, bus_voltage=bus,
+            self._last_torque = float(torque)
+            self.telemetry.push(self._elapsed(), speed=speed, position=0.0, bus_voltage=bus,
                                 pwm_percent=pwm, driver_temp=drv_temp, motor_temp=mot_temp,
                                 multi_turn_encoder=encoder, torque=torque)
 
@@ -221,15 +230,17 @@ class PiccoloApp:
         self.log("SERIAL ERROR: %s - disconnecting." % exc)
         self.worker.submit(self.serial.disconnect)
 
-    def _auto_refresh(self, now: float):
-        address = self.device_address()
-        serial = self.serial
-
+    def _poll_driver_status(self, now: float, address: int):
         if not self._slow_busy and now - self._last_slow >= SLOW_REFRESH_INTERVAL_S:
             self._last_slow = now
             self._slow_busy = True
-            self.worker.submit(lambda: serial.read_property(address, p.Prop.DC_BUS_VOLTAGE),
-                               self._on_slow, self._on_slow_error)
+            self.worker.submit(lambda: self.serial.read_driver_status(address),
+                               lambda status: self._on_slow(address, status),
+                               lambda exc: self._on_slow_error(address, exc))
+
+    def _auto_refresh(self, now: float):
+        address = self.device_address()
+        serial = self.serial
 
         if not self._fast_busy and now - self._last_fast >= self.telemetry_panel.refresh_interval:
             self._last_fast = now
@@ -246,22 +257,23 @@ class PiccoloApp:
 
             self.worker.submit(job, self._on_fast, self._on_fast_error)
 
-    def _push_with_last(self):
-        t = self.telemetry
-        t.push(self._elapsed(), speed=self._last_speed, current=t.last("current"), position=self._last_encoder,
-               bus_voltage=self._last_bus_voltage, pwm_percent=t.last("pwm_percent"),
-               driver_temp=t.last("driver_temp"), motor_temp=t.last("motor_temp"),
-               multi_turn_encoder=self._last_encoder, torque=self._last_torque)
+    def _push_with_last(self, **status_values):
+        self.telemetry.push(self._elapsed(), speed=self._last_speed, position=self._last_encoder,
+                            multi_turn_encoder=self._last_encoder, torque=self._last_torque, **status_values)
 
-    def _on_slow(self, raw):
+    def _on_slow(self, address, status):
         self._slow_busy = False
-        self._last_bus_voltage = raw / 100.0
-        self._push_with_last()
-        self.log("TX > Slow telemetry refresh: Bus Voltage = %.2fV" % self._last_bus_voltage)
+        if not self.serial.is_connected or address != self.device_address():
+            return
+        self.telemetry_panel.set_driver_status(status)
+        self._push_with_last(bus_voltage=status.bus_voltage, current=status.motor_current,
+                             motor_temp=status.motor_temperature)
 
-    def _on_slow_error(self, exc):
+    def _on_slow_error(self, address, exc):
         self._slow_busy = False
-        self.log("Slow telemetry refresh error: %s" % exc)
+        if self.serial.is_connected and address == self.device_address():
+            self.telemetry_panel.set_driver_status(None)
+            self.log("Driver status refresh error: %s" % exc)
 
     def _on_fast(self, result):
         self._fast_busy = False
@@ -272,7 +284,9 @@ class PiccoloApp:
             return
         self._last_encoder = float(values.get(p.Prop.MULTI_TURN_ENCODER, self._last_encoder))
         self._last_speed = float(values.get(p.Prop.MOTION_SPEED, self._last_speed))
-        self._last_torque = float(values.get(p.Prop.MOTION_TORQUE, self._last_torque))
+        if p.Prop.MOTION_TORQUE in values:
+            self._last_torque = float(values[p.Prop.MOTION_TORQUE])
+            self.torque_calibration.on_motor_torque(self._last_torque)
         self._push_with_last()
         self.log("TX > Fast telemetry refresh: Encoder = %d, Speed = %d, Torque = %d"
                  % (self._last_encoder, self._last_speed, self._last_torque))
@@ -284,6 +298,10 @@ class PiccoloApp:
     def close(self):
         self._closing = True
         try:
+            self.jog.impedance.shutdown()
+            if self.jog.impedance.streaming and self.serial.is_connected:
+                address = self.device_address()
+                self.worker.submit(lambda: self.serial.disarm(address))
             self.worker.submit(self.serial.disconnect)
             self.worker.stop()
         finally:

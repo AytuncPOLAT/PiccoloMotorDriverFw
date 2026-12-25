@@ -71,13 +71,34 @@ class Prop(IntEnum):
     GATE_DRIVE_TIME = 38
     GATE_DRIVER_TYPE = 39
     GATE_CONFIG_STATUS = 40
-    INVERSE_ENCODER = 41
     MOTION_SPEED = 42
     MOTION_TORQUE = 43
     MOTION_SPEED_SETPOINT = 44
     COGGING_MAP_MEAN = 45
     COGGING_MAP_CHUNK = 46
     ANTI_COGGING_TORQUE_PERCENTAGE = 47
+    IMPEDANCE_KP = 48
+    IMPEDANCE_KD = 49
+    IMPEDANCE_TORQUE_LIMIT = 50
+    IMPEDANCE_TORQUE_CONSTANT = 51
+    IMPEDANCE_GEAR_EFFICIENCY = 52
+    IMPEDANCE_WATCHDOG_MS = 53
+    IMPEDANCE_JOINT_VELOCITY = 54
+    IMPEDANCE_JOINT_TORQUE = 55
+    IMPEDANCE_STATUS = 56
+    MOTOR_CURRENT = 57
+    MOTOR_TEMPERATURE = 58
+    ERROR_CODE = 59
+    IS_ARMED = 60
+
+
+@dataclass(frozen=True)
+class DriverStatus:
+    bus_voltage: float
+    motor_current: float
+    motor_temperature: int
+    error_code: int
+    is_armed: bool
 
 
 class ControllerType(IntEnum):
@@ -86,6 +107,7 @@ class ControllerType(IntEnum):
     SPEED = 2
     POSITION = 3
     COGGING_CALIBRATION = 6
+    IMPEDANCE = 7
 
 
 class CoggingStatus(IntEnum):
@@ -267,11 +289,19 @@ PROPERTY_LABELS = {
     Prop.POSITION_HOME_MAX: "Position Home Max",
     Prop.ANTI_COGGING_TORQUE_PERCENTAGE: "AntiCoggingTorquePercentage",
     Prop.INVERSE_TORQUE: "Inverse Torque",
-    Prop.INVERSE_ENCODER: "Inverse Encoder Direction",
+    Prop.IMPEDANCE_KP: "Impedance Kp (mNm/rad)",
+    Prop.IMPEDANCE_KD: "Impedance Kd (uNm*s/rad)",
+    Prop.IMPEDANCE_TORQUE_LIMIT: "Impedance Torque Limit (mNm)",
+    Prop.IMPEDANCE_TORQUE_CONSTANT: "Motor Kt (uNm/A)",
+    Prop.IMPEDANCE_GEAR_EFFICIENCY: "Gear Efficiency (permille)",
+    Prop.IMPEDANCE_WATCHDOG_MS: "Impedance Watchdog (ms)",
+    Prop.IMPEDANCE_JOINT_VELOCITY: "Joint Velocity (mrad/s)",
+    Prop.IMPEDANCE_JOINT_TORQUE: "Joint Torque (mNm)",
+    Prop.IMPEDANCE_STATUS: "Impedance Status",
 }
 
 READ_ONLY_PROPERTIES = {Prop.FLASH_MAGIC, Prop.DC_BUS_VOLTAGE, Prop.GATE_DRIVER_TYPE, Prop.GATE_CONFIG_STATUS}
-BOOLEAN_PROPERTIES = {Prop.INVERSE_TORQUE, Prop.INVERSE_ENCODER}
+BOOLEAN_PROPERTIES = {Prop.INVERSE_TORQUE}
 DISPLAY_ONLY_PROPERTIES = {Prop.GATE_DRIVER_TYPE, Prop.GATE_CONFIG_STATUS}
 GATE_DRIVER_8353 = 8353
 
@@ -331,6 +361,12 @@ def default_value(prop: Prop) -> int:
         Prop.GATE_LS_SOURCE: 1,
         Prop.GATE_LS_SINK: 1,
         Prop.GATE_DRIVE_TIME: 3,
+        Prop.IMPEDANCE_KP: 5000,
+        Prop.IMPEDANCE_KD: 100000,
+        Prop.IMPEDANCE_TORQUE_LIMIT: 1000,
+        Prop.IMPEDANCE_TORQUE_CONSTANT: 80000,
+        Prop.IMPEDANCE_GEAR_EFFICIENCY: 900,
+        Prop.IMPEDANCE_WATCHDOG_MS: 200,
     }
     return defaults.get(prop, 0)
 
@@ -345,8 +381,9 @@ class ConfigItem:
 
 def build_config_items():
     props = [Prop(v) for v in range(Prop.FLASH_MAGIC, Prop.POSITION_HOME_MAX + 1)]
-    props += [Prop.INVERSE_TORQUE, Prop.INVERSE_ENCODER, Prop.ANTI_COGGING_TORQUE_PERCENTAGE]
+    props += [Prop.INVERSE_TORQUE, Prop.ANTI_COGGING_TORQUE_PERCENTAGE]
     props += [Prop(v) for v in range(Prop.GATE_HS_SOURCE, Prop.GATE_CONFIG_STATUS + 1)]
+    props += [Prop(v) for v in range(Prop.IMPEDANCE_KP, Prop.IMPEDANCE_WATCHDOG_MS + 1)]
     return [ConfigItem(p, property_category(p), PROPERTY_LABELS.get(p, "Unknown"), default_value(p))
             for p in props]
 

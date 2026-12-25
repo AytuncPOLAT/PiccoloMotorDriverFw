@@ -29,3 +29,14 @@ def pattern_path(name, period, amplitude, lift, samples=120):
     if name == "Manual":
         return []
     return [pattern_offset(name, period * i / samples, period, amplitude, lift) for i in range(samples + 1)]
+
+
+def gamepad_foot_velocity(state, speed):
+    """Foot velocity (vx, vy, vz) in mm/s from a gamepad state, in the leg frame (x fwd, y left, z up).
+
+    Left stick up/right moves the foot forward/right. The right trigger pushes the foot down (extends the
+    leg), the left trigger pulls it up.
+    """
+    if state is None:
+        return 0.0, 0.0, 0.0
+    return state.ly * speed, -state.lx * speed, (state.lt - state.rt) * speed

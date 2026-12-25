@@ -1,6 +1,8 @@
 #ifndef USER_INTERFACE
 #define USER_INTERFACE
 
+#include <atomic>
+
 extern "C"
 {
 #include "main.h"
@@ -31,6 +33,24 @@ public:
 	void Play(uint8_t time);
 };
 
+class CanBusTxActivityState
+{
+public:
+	void Play();
+	void MarkActivity() { actFlag.store(true, std::memory_order_relaxed); }
+private:
+	std::atomic<bool> actFlag{false};
+};
+
+class CanBusRxActivityState
+{
+public:
+	void Play();
+	void MarkActivity() { actFlag.store(true, std::memory_order_relaxed); }
+private:
+	std::atomic<bool> actFlag{false};
+};
+
 class PingState
 {
 public:
@@ -56,12 +76,16 @@ public:
 	void PingActivity();
 	void Ping();
 	void Init();
+	void CanBusTxActivity();
+	void CanBusRxActivity();
 
 private:
 	HeartBeatState heartBeat;
 	WarningState warning;
 	ErrorState error;
 	CommActivityState commAct;
+	CanBusTxActivityState canBusTxAct;
+	CanBusRxActivityState canBusRxAct;
 	PingState pingAct;
 
 	BaseType_t uiTaskHandle;

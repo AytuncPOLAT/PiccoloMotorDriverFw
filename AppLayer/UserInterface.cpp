@@ -1,6 +1,8 @@
 #include "UserInterface.hpp"
 #include "BoardConfig/BoardConfig.h"
 
+static_assert(ATOMIC_BOOL_LOCK_FREE == 2, "CAN activity flags must be lock-free in interrupt context");
+
 void HeartBeatState::Play(uint8_t time)
 {
 	if(time == 0)
@@ -34,6 +36,26 @@ void CommActivityState::Play(uint8_t time)
 	HAL_GPIO_WritePin(BOARD_STATUS_ERROR_PORT, BOARD_STATUS_ERROR_PIN, GPIO_PIN_SET);
 	osDelay(5);
 	HAL_GPIO_WritePin(BOARD_STATUS_ERROR_PORT, BOARD_STATUS_ERROR_PIN, GPIO_PIN_RESET);
+}
+
+void CanBusTxActivityState::Play()
+{
+	if (!actFlag.exchange(false, std::memory_order_relaxed))
+		return;
+
+	HAL_GPIO_WritePin(BOARD_CAN_ACTIVITY_TX_PORT, BOARD_CAN_ACTIVITY_TX_PIN, GPIO_PIN_SET);
+	osDelay(5);
+	HAL_GPIO_WritePin(BOARD_CAN_ACTIVITY_TX_PORT, BOARD_CAN_ACTIVITY_TX_PIN, GPIO_PIN_RESET);
+}
+
+void CanBusRxActivityState::Play()
+{
+	if (!actFlag.exchange(false, std::memory_order_relaxed))
+		return;
+
+	HAL_GPIO_WritePin(BOARD_CAN_ACTIVITY_RX_PORT, BOARD_CAN_ACTIVITY_RX_PIN, GPIO_PIN_SET);
+	osDelay(5);
+	HAL_GPIO_WritePin(BOARD_CAN_ACTIVITY_RX_PORT, BOARD_CAN_ACTIVITY_RX_PIN, GPIO_PIN_RESET);
 }
 
 void PingState::Play(uint8_t time)
@@ -87,6 +109,9 @@ void UserInterface::UiTask(void *argument)
 			break;
 		}
 
+		objectHandle->canBusTxAct.Play();
+		objectHandle->canBusRxAct.Play();
+
 		osDelay(10);
 		if(objectHandle->tenMsCounter++ > 99)
 		{
@@ -118,4 +143,14 @@ void UserInterface::PingActivity()
 	oldState = state;
 	tenMsCounter = 0;
 	state = UiState::Ping;
+}
+
+void UserInterface::CanBusTxActivity()
+{
+	canBusTxAct.MarkActivity();
+}
+
+void UserInterface::CanBusRxActivity()
+{
+	canBusRxAct.MarkActivity();
 }

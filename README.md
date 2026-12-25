@@ -90,6 +90,24 @@ the device configuration to flash so it survives a reboot.
 The flag uses a previously reserved configuration word, preserving the existing
 flash layout and property IDs. Older reserved values other than `1` load as off.
 
+### Driver status
+PiccoloGui polls **Driver Status** once per second while connected, independently
+of motion auto-refresh. It shows bus voltage, signed d-axis motor current, motor
+temperature (a fixed **25 °C** until a sensor is fitted), the system error code
+(`0` means no fault), and the firmware's logical armed state. Arm and Disarm
+are confirmed by reading back that state; arming requires firmware that supports
+driver status. Disarm still sends its command if status cannot be read.
+
+Over USB or CAN, read the fields with `READ_REALTIME` (command `5`), one signed
+32-bit little-endian value per response: bus voltage (`22`, mV), motor current
+(`57`, mA), motor temperature (`58`, °C), error code (`59`), and armed state
+(`60`, `0` or `1`). The existing `READ_FROM_DEVICE` bus-voltage register still
+returns millivolts.
+
+Encoder inversion is no longer configurable. Existing flash layouts are
+preserved, but the old direction setting is ignored. If it was enabled, verify
+encoder direction and recalibrate the motor encoder offset before re-arming.
+
 ### DRV8353S gate driver configuration
 PiccoloGui's **Gate Driver (DRV8353S)** section exposes high-/low-side source and
 sink current, peak drive time, and CSA gain (5, 10, 20, or 40 V/V). **W** applies
@@ -124,6 +142,18 @@ integer torque command sent using the firmware's serial frame format. Starting
 output selects torque control but does not arm the motor. Stopping output or
 losing fresh weight data sends a zero torque command.
 
+## Caches and DMA buffers
+The Cortex-M7 instruction and data caches are enabled at startup. Any memory a DMA
+controller reads or writes must be declared with `DMA_BUFFER` from
+`HardwareLayer/DmaMemory.hpp`. Those buffers are placed in the `.dma_buffer` section in
+D2 SRAM (`0x30000000`, 32 KB). The MPU maps that SRAM as non-cacheable, and startup
+clears it. Do not pass ordinary stack, `.data`, or `.bss` buffers directly to DMA; copy
+them into a `DMA_BUFFER` first, as the RS485 transmit path does. DTCM cannot be used for
+DMA1/DMA2 buffers.
+
+The core runs at 400 MHz (25 MHz HSE / 5 × 80), which requires regulator scale VOS1 and
+two flash wait states (`Hardware::SystemClockConfig`). Running at VOS3 causes corrupted
+flash fetches and a boot-time MemManage fault once the caches are enabled.
 ## Project layout
 - `AppLayer/` — application logic and control loops.
 - `HardwareLayer/` — hardware abstraction and peripheral drivers.

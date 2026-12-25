@@ -20,14 +20,26 @@ extern "C"
         HAL_FDCAN_IRQHandler(&global_fdcan->hfdcan);
     }
 
-    void HAL_FDCAN_RxBufferNewMessageCallback(FDCAN_HandleTypeDef *hcan)
+    void HAL_FDCAN_RxFifo0Callback(FDCAN_HandleTypeDef *hcan, uint32_t RxFifo0ITs)
     {
-    	HAL_FDCAN_GetRxMessage(hcan, FDCAN_RX_BUFFER0, &global_fdcan->RxHeader, global_fdcan->RxData);
-    	global_fdcan->newData = true;
-
-    	if(global_fdcan->callbackHandle != nullptr)
+    	if ((RxFifo0ITs & FDCAN_IT_RX_FIFO0_NEW_MESSAGE) == 0U)
     	{
-    		global_fdcan->callbackHandle->OnReceive(global_fdcan->RxData, 8, global_fdcan);
+    		return;
+    	}
+
+    	// Drain everything that arrived while the interrupt was pending.
+    	while (HAL_FDCAN_GetRxFifoFillLevel(hcan, FDCAN_RX_FIFO0) > 0U)
+    	{
+    		if (HAL_FDCAN_GetRxMessage(hcan, FDCAN_RX_FIFO0, &global_fdcan->RxHeader, global_fdcan->RxData) != HAL_OK)
+    		{
+    			break;
+    		}
+    		global_fdcan->newData = true;
+
+    		if(global_fdcan->callbackHandle != nullptr)
+    		{
+    			global_fdcan->callbackHandle->OnReceive(global_fdcan->RxData, 8, global_fdcan);
+    		}
     	}
     }
 }
@@ -69,7 +81,8 @@ void FdCanDriver::Init()
     hfdcan.Instance = FDCAN1;
     hfdcan.Init.FrameFormat = FDCAN_FRAME_CLASSIC;
     hfdcan.Init.Mode = FDCAN_MODE_NORMAL;
-    hfdcan.Init.AutoRetransmission = DISABLE;
+    // Without retransmission, a frame that loses arbitration or hits a bus error is silently lost.
+    hfdcan.Init.AutoRetransmission = ENABLE;
     hfdcan.Init.TransmitPause = DISABLE;
     hfdcan.Init.ProtocolException = DISABLE;
     hfdcan.Init.NominalPrescaler = 25;
@@ -83,15 +96,15 @@ void FdCanDriver::Init()
     hfdcan.Init.MessageRAMOffset = 0;
     hfdcan.Init.StdFiltersNbr = 1;
     hfdcan.Init.ExtFiltersNbr = 0;
-    hfdcan.Init.RxFifo0ElmtsNbr = 1;
+    hfdcan.Init.RxFifo0ElmtsNbr = 32;
     hfdcan.Init.RxFifo0ElmtSize = FDCAN_DATA_BYTES_8;
     hfdcan.Init.RxFifo1ElmtsNbr = 0;
     hfdcan.Init.RxFifo1ElmtSize = FDCAN_DATA_BYTES_8;
-    hfdcan.Init.RxBuffersNbr = 1;
+    hfdcan.Init.RxBuffersNbr = 0;
     hfdcan.Init.RxBufferSize = FDCAN_DATA_BYTES_8;
     hfdcan.Init.TxEventsNbr = 0;
-    hfdcan.Init.TxBuffersNbr = 32;
-    hfdcan.Init.TxFifoQueueElmtsNbr = 0;
+    hfdcan.Init.TxBuffersNbr = 0;
+    hfdcan.Init.TxFifoQueueElmtsNbr = 32;
     hfdcan.Init.TxFifoQueueMode = FDCAN_TX_FIFO_OPERATION;
     hfdcan.Init.TxElmtSize = FDCAN_DATA_BYTES_8;
 
@@ -117,7 +130,10 @@ void FdCanDriver::Init()
     //HAL_FDCAN_ConfigFilter(&hfdcan, &sFilterConfig);
 
 
-    HAL_FDCAN_ActivateNotification(&hfdcan, FDCAN_IT_RX_BUFFER_NEW_MESSAGE, FDCAN_IT_TX_COMPLETE);
+    // Only frames matching the device-address filter (SetSingleFilter) are accepted.
+    HAL_FDCAN_ConfigGlobalFilter(&hfdcan, FDCAN_REJECT, FDCAN_REJECT, FDCAN_REJECT_REMOTE, FDCAN_REJECT_REMOTE);
+
+    HAL_FDCAN_ActivateNotification(&hfdcan, FDCAN_IT_RX_FIFO0_NEW_MESSAGE, 0);
 
     HAL_NVIC_SetPriority(FDCAN1_IT0_IRQn, 5, 5);
     HAL_NVIC_SetPriority(FDCAN1_IT1_IRQn, 5, 5);
@@ -128,37 +144,37 @@ void FdCanDriver::Init()
 
     /* Start the FDCAN module */
     HAL_FDCAN_Start(&hfdcan);
-
-    HAL_FDCAN_EnableTxBufferRequest(&hfdcan, FDCAN_TX_BUFFER0);
-
-    HAL_FDCAN_GetRxMessage(&hfdcan, FDCAN_RX_BUFFER0, &RxHeader, RxData);
 }
 
 void FdCanDriver::AddMessageToTxQueue(uint8_t msgId, uint8_t* payload)
 {
-    TxHeader.Identifier = msgId;
-    TxHeader.IdType = FDCAN_STANDARD_ID;
-    TxHeader.TxFrameType = FDCAN_DATA_FRAME;
-    TxHeader.DataLength = FDCAN_DLC_BYTES_8;
-    TxHeader.ErrorStateIndicator = FDCAN_ESI_PASSIVE;
-    TxHeader.BitRateSwitch = FDCAN_BRS_OFF;
-    TxHeader.FDFormat = FDCAN_CLASSIC_CAN;
-    TxHeader.TxEventFifoControl = FDCAN_STORE_TX_EVENTS;
-    TxHeader.MessageMarker = 0x0;
-    HAL_FDCAN_AddMessageToTxBuffer(&hfdcan, &TxHeader, payload, FDCAN_TX_BUFFER0);
-    HAL_FDCAN_EnableTxBufferRequest(&hfdcan, FDCAN_TX_BUFFER0);
+    FDCAN_TxHeaderTypeDef txHeader = {};
+    txHeader.Identifier = msgId;
+    txHeader.IdType = FDCAN_STANDARD_ID;
+    txHeader.TxFrameType = FDCAN_DATA_FRAME;
+    txHeader.DataLength = FDCAN_DLC_BYTES_8;
+    txHeader.ErrorStateIndicator = FDCAN_ESI_ACTIVE;
+    txHeader.BitRateSwitch = FDCAN_BRS_OFF;
+    txHeader.FDFormat = FDCAN_CLASSIC_CAN;
+    txHeader.TxEventFifoControl = FDCAN_NO_TX_EVENTS;
+    txHeader.MessageMarker = 0x0;
+
+    // Called from the USB/FDCAN ISRs and from task context; the FIFO put index must not race.
+    const uint32_t primask = __get_PRIMASK();
+    __disable_irq();
+    HAL_FDCAN_AddMessageToTxFifoQ(&hfdcan, &txHeader, payload);
+    __set_PRIMASK(primask);
 }
 
 void FdCanDriver::SetSingleFilter(uint16_t canId)
 {
-    /* Configure standard ID reception filter to Rx buffer 0 */
+    /* Configure standard ID reception filter to Rx FIFO 0 */
     sFilterConfig.IdType = FDCAN_STANDARD_ID;
     sFilterConfig.FilterIndex = filterIndex;
     sFilterConfig.FilterType = FDCAN_FILTER_DUAL;
-    sFilterConfig.FilterConfig = FDCAN_FILTER_TO_RXBUFFER;
+    sFilterConfig.FilterConfig = FDCAN_FILTER_TO_RXFIFO0;
     sFilterConfig.FilterID1 = canId;
     sFilterConfig.FilterID2 = 0x999;
-    sFilterConfig.RxBufferIndex = 0;
     HAL_FDCAN_ConfigFilter(&hfdcan, &sFilterConfig);
 
     filterIndex++;

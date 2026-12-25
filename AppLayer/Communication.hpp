@@ -79,11 +79,22 @@ namespace AppLayer
 
 		void OnCanReceive(uint8_t* Buf, uint32_t Len);
 
+		// Reassembles serial frames from a byte stream: the host may merge several frames
+		// into one USB packet or split a frame across packets.
+		struct FrameAssembler
+		{
+			uint8_t buffer[sizeof(Common::SerialFrame)];
+			uint32_t length = 0;
+		};
+		FrameAssembler usbAssembler;
+		FrameAssembler rs485Assembler;
+
 		Common::UartReceiveAdapter<Communication> usbCdcCallback;
 		Common::UartReceiveAdapter<Communication> rs485Callback;
 
-		void ProcessFrame(uint8_t *Buf, uint32_t Len);
-		bool LoadAndValidateSerialFrame(Common::CommPacket &packet, uint8_t *Buf, uint32_t Len);
+		void ProcessStream(FrameAssembler& assembler, const uint8_t *Buf, uint32_t Len);
+		void ProcessFrame(const Common::SerialFrame& frame, BaseType_t& higherPriorityTaskWoken);
+		bool LoadAndValidateSerialFrame(Common::CommPacket &packet, const uint8_t *Buf, uint32_t Len);
 	};
 }
 #endif // COMMUNICATION_HPP

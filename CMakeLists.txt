@@ -62,6 +62,7 @@ target_sources(${CMAKE_PROJECT_NAME} PRIVATE
     AppLayer/App.cpp
     AppLayer/Communication.cpp
     AppLayer/DebugPrint.cpp
+    AppLayer/ImpedanceControl.cpp
     AppLayer/MotorControl.cpp
     AppLayer/PidControl.cpp
     AppLayer/PowerSupply.cpp

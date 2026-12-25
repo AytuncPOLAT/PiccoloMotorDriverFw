@@ -35,6 +35,7 @@ const osThreadAttr_t defaultTask_attributes =
 void SystemClock_Config(void);
 void PeriphCommonClock_Config(void);
 static void MPU_Config(void);
+static void DmaMemory_Init(void);
 static void MX_GPIO_Init(void);
 static void MX_UART5_Init(void);
 
@@ -44,9 +45,10 @@ void StartDefaultTask(void *argument);
 
 int main(void)
 {
-//	MPU_Config();
+	MPU_Config();
+	DmaMemory_Init();
 	SCB_EnableICache();
-	//SCB_EnableDCache();
+	SCB_EnableDCache();
 
 	HAL_Init();
 
@@ -66,7 +68,7 @@ int main(void)
 
 	osKernelInitialize();
 
-	Common::packetQueue = xQueueCreate(5, sizeof(Common::CommPacket));
+	Common::packetQueue = xQueueCreate(16, sizeof(Common::CommPacket));
 	
 	defaultTaskHandle = osThreadNew(StartDefaultTask, (void*)&app,
 									&defaultTask_attributes);
@@ -160,6 +162,15 @@ static void MX_GPIO_Init(void)
 	GPIO_InitStruct.Pin = BOARD_STATUS_HEARTBEAT_PIN;
 	HAL_GPIO_Init(BOARD_STATUS_HEARTBEAT_PORT, &GPIO_InitStruct);
 
+#if defined(BOARD_PICCOLO2)
+	HAL_GPIO_WritePin(BOARD_CAN_ACTIVITY_TX_PORT, BOARD_CAN_ACTIVITY_TX_PIN, GPIO_PIN_RESET);
+	HAL_GPIO_WritePin(BOARD_CAN_ACTIVITY_RX_PORT, BOARD_CAN_ACTIVITY_RX_PIN, GPIO_PIN_RESET);
+	GPIO_InitStruct.Pin = BOARD_CAN_ACTIVITY_TX_PIN;
+	HAL_GPIO_Init(BOARD_CAN_ACTIVITY_TX_PORT, &GPIO_InitStruct);
+	GPIO_InitStruct.Pin = BOARD_CAN_ACTIVITY_RX_PIN;
+	HAL_GPIO_Init(BOARD_CAN_ACTIVITY_RX_PORT, &GPIO_InitStruct);
+#endif
+
 	GPIO_InitStruct.Pin = BOARD_GATE_DRIVER_ENABLE_PIN;
 	GPIO_InitStruct.Mode = GPIO_MODE_OUTPUT_PP;
 	GPIO_InitStruct.Pull = GPIO_NOPULL;
@@ -239,8 +250,38 @@ void MPU_Config(void)
 	MPU_InitStruct.IsBufferable = MPU_ACCESS_NOT_BUFFERABLE;
 
 	HAL_MPU_ConfigRegion(&MPU_InitStruct);
+
+	/* D2 SRAM (RAM_D2) holds DMA buffers: normal memory, non-cacheable. */
+	MPU_InitStruct.Enable = MPU_REGION_ENABLE;
+	MPU_InitStruct.Number = MPU_REGION_NUMBER1;
+	MPU_InitStruct.BaseAddress = D2_AHBSRAM_BASE;
+	MPU_InitStruct.Size = MPU_REGION_SIZE_32KB;
+	MPU_InitStruct.SubRegionDisable = 0x00;
+	MPU_InitStruct.TypeExtField = MPU_TEX_LEVEL1;
+	MPU_InitStruct.AccessPermission = MPU_REGION_FULL_ACCESS;
+	MPU_InitStruct.DisableExec = MPU_INSTRUCTION_ACCESS_DISABLE;
+	MPU_InitStruct.IsShareable = MPU_ACCESS_NOT_SHAREABLE;
+	MPU_InitStruct.IsCacheable = MPU_ACCESS_NOT_CACHEABLE;
+	MPU_InitStruct.IsBufferable = MPU_ACCESS_NOT_BUFFERABLE;
+
+	HAL_MPU_ConfigRegion(&MPU_InitStruct);
 	/* Enables the MPU */
 	HAL_MPU_Enable(MPU_PRIVILEGED_DEFAULT);
+}
+
+static void DmaMemory_Init(void)
+{
+	extern uint8_t __dma_buffer_start[];
+	extern uint8_t __dma_buffer_end[];
+
+	__HAL_RCC_D2SRAM1_CLK_ENABLE();
+	__HAL_RCC_D2SRAM2_CLK_ENABLE();
+
+	/* .dma_buffer is NOLOAD, so the startup code does not clear it. */
+	for (uint8_t* p = __dma_buffer_start; p < __dma_buffer_end; ++p)
+	{
+		*p = 0U;
+	}
 }
 
 void HAL_TIM_PeriodElapsedCallback(TIM_HandleTypeDef *htim)

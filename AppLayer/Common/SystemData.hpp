@@ -3,6 +3,7 @@
 
 #include <stdint.h>
 #include <math.h>
+#include "ErrorHandler.hpp"
 #ifndef PICCOLO_GUI
 #include "FreeRTOS.h"
 #include "queue.h"
@@ -86,7 +87,8 @@ namespace Common
 		TORQUE,
 		SPEED,
 		POSITION,
-		COGGING_CALIBRATION = 6
+		COGGING_CALIBRATION = 6,
+		IMPEDANCE = 7
 	};
 
 	enum class COGGING_CALIBRATION_STATUS : int32_t
@@ -170,13 +172,25 @@ namespace Common
 		GATE_DRIVE_TIME,
 		GATE_DRIVER_TYPE,
 		GATE_CONFIG_STATUS,
-		INVERSE_ENCODER,
-		MOTION_SPEED,
+		MOTION_SPEED = 42, // 41 is retired.
 		MOTION_TORQUE,
 		MOTION_SPEED_SETPOINT,
 		COGGING_MAP_MEAN,
 		COGGING_MAP_CHUNK,
 		ANTI_COGGING_TORQUE_PERCENTAGE,
+		IMPEDANCE_KP,                // joint mNm/rad
+		IMPEDANCE_KD,                // joint uNm*s/rad
+		IMPEDANCE_TORQUE_LIMIT,      // joint mNm
+		IMPEDANCE_TORQUE_CONSTANT,   // motor uNm/A
+		IMPEDANCE_GEAR_EFFICIENCY,   // per mille
+		IMPEDANCE_WATCHDOG_MS,       // ms, 0 disables
+		IMPEDANCE_JOINT_VELOCITY,    // read-only, joint mrad/s
+		IMPEDANCE_JOINT_TORQUE,      // read-only, commanded joint mNm
+		IMPEDANCE_STATUS,            // read-only, ImpedanceController::Status
+		MOTOR_CURRENT,
+		MOTOR_TEMPERATURE,
+		ERROR_CODE,
+		IS_ARMED,
 	};
 
 	constexpr uint8_t COGGING_MAP_CHUNK_MARKER = 0xC7U;
@@ -237,6 +251,22 @@ namespace Common
 				config.driveTime <= 3U;
 	}
 
+	constexpr uint32_t IMPEDANCE_CONFIG_MAGIC = 0x494D5031U; // "IMP1"
+
+	// Persistent impedance-controller parameters; validated by AppLayer::ImpedanceController.
+	struct __attribute__((packed)) ImpedanceConfiguration
+	{
+		uint32_t magic;
+		int32_t kp;
+		int32_t kd;
+		int32_t torqueLimit;
+		int32_t torqueConstant;
+		int32_t gearEfficiency;
+		int32_t watchdogMs;
+	};
+
+	static_assert(sizeof(ImpedanceConfiguration) == 7 * sizeof(uint32_t), "Impedance config must fill the former padding");
+
 	struct __attribute__((packed)) ConfigurationData
 	{
 		uint32_t flashMagicNumber;
@@ -291,8 +321,8 @@ namespace Common
 		uint32_t inverseTorque;
 		uint32_t gateConfigMagic;
 		GateDriverConfiguration gateDriver;
-		uint32_t inverseEncoder;
-		uint32_t padding32[7];
+		uint32_t reservedEncoderWord; // Preserve saved configuration offsets and CRC.
+		ImpedanceConfiguration impedance;
 		uint32_t antiCoggingTorquePercentage;
 		uint16_t padding16[1];
 		uint16_t crc16;
@@ -301,16 +331,24 @@ namespace Common
 	static_assert(sizeof(ConfigurationData) % 32 == 0, "Configuration data struct alignment error"
 			", Configuration data must be aligned to 32 bytes");
 
+	struct DriverStatus
+	{
+		int32_t busVoltage = 0; // mV
+		int32_t motorCurrent = 0; // signed d-axis current in mA
+		int32_t motorTemperature = 25; // degrees Celsius, placeholder until a sensor is fitted
+		ErrorType errorCode = ErrorType::OK;
+		bool isArmed = false;
+	};
+
 	struct RealtimeData
 	{
 		int elecAngle = 0;
-		int motorCurrent = 0;
 		int torque = 0;
 		int torqueGet = 0;
 		int speed = 0;
 		int speedGet = 0;
 		int position = 0;
-		int dcBusVoltage = 0;
+		DriverStatus driverStatus;
 		bool isConfigChanged = false;
 		int multiTurnEncoder = 0;
 		GateConfigStatus gateConfigStatus = GateConfigStatus::OK;

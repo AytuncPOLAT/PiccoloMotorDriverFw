@@ -4,7 +4,9 @@ from collections import deque
 import json
 import math
 import os
+import queue
 import sys
+import threading
 import time
 import tkinter as tk
 from tkinter import filedialog, ttk
@@ -158,10 +160,15 @@ class JogPanel(CollapsiblePanel):
              ("Speed", p.Cmd.MOTION_SPEED_COMMAND),
              ("Position", p.Cmd.MOTION_POS_COMMAND))
 
-    def __init__(self, parent, ctx, **kwargs):
+    def __init__(self, parent, ctx, gamepad=None, **kwargs):
         super().__init__(parent, "Jog Control", **kwargs)
         self.ctx = ctx
-        body = self.body
+        self.notebook = ttk.Notebook(self.body)
+        self.notebook.pack(fill="both", expand=True)
+        body = ttk.Frame(self.notebook, padding=4)
+        self.notebook.add(body, text="Jog")
+        self.impedance = ImpedancePanel(self.notebook, ctx, gamepad=gamepad)
+        self.notebook.add(self.impedance, text="Impedance")
         self.mode_var = tk.IntVar(value=0)
         self.current = [0.0, 0.0, 0.0]
 
@@ -214,6 +221,500 @@ class JogPanel(CollapsiblePanel):
             lambda: self.ctx.serial.send_command(address, command, value),
             lambda _r: self.ctx.log("TX > Jog: Mode=%s Value=%d" % (name, value)),
             lambda exc: self.ctx.log("Jog send failed: %s" % exc))
+
+
+# ---------------------------------------------------------------------------
+# Impedance (gamepad)
+# ---------------------------------------------------------------------------
+
+ENCODER_COUNTS_PER_REV = 16384
+IMPEDANCE_STREAM_INTERVAL_S = 0.02
+IMPEDANCE_READ_EVERY = 5
+IMPEDANCE_GAIN_WRITE_INTERVAL_S = 0.2
+IMPEDANCE_GAIN_RAMP_TIME_S = 2.0
+# The streamer stops sending when the UI has not refreshed the setpoint for this long,
+# so a hung GUI still trips the firmware watchdog instead of holding a stale target.
+IMPEDANCE_SETPOINT_MAX_AGE_S = 0.5
+IMPEDANCE_STATUS_TEXT = {0: "Inactive", 1: "Active", 2: "Watchdog: damping", 3: "Watchdog: disarmed"}
+
+
+def counts_per_joint_rad(gear_ratio: float) -> float:
+    return ENCODER_COUNTS_PER_REV * gear_ratio / (2.0 * math.pi)
+
+
+def impedance_setpoint(lx, ly, home_counts, position_range_rad, torque_range_nm, gear_ratio):
+    """Left stick X -> target position around home [counts]; Y -> feedforward torque [mNm]."""
+    target = home_counts + int(round(lx * position_range_rad * counts_per_joint_rad(gear_ratio)))
+    torque = int(round(ly * torque_range_nm * 1000.0))
+    return target, torque
+
+
+def ramp_gain(value, stick, maximum, dt, ramp_time_s=IMPEDANCE_GAIN_RAMP_TIME_S):
+    """Full stick deflection sweeps the gain over its whole range in `ramp_time_s`."""
+    return max(0.0, min(maximum, value + stick * maximum * dt / ramp_time_s))
+
+
+class ImpedanceStreamer:
+    """Sends impedance setpoints on a dedicated thread at a fixed period.
+
+    The Tk loop stalls during redraws (a matplotlib plot draw takes ~150-300 ms), so
+    streaming from the GUI tick caused periodic pauses. The UI thread only publishes
+    the latest setpoint and gain writes; results are collected with `drain()`.
+    """
+
+    def __init__(self, serial, period_s=IMPEDANCE_STREAM_INTERVAL_S, read_every=IMPEDANCE_READ_EVERY,
+                 max_setpoint_age_s=IMPEDANCE_SETPOINT_MAX_AGE_S, threaded=True):
+        self._serial = serial
+        self._period_s = period_s
+        self._read_every = read_every
+        self._max_setpoint_age_s = max_setpoint_age_s
+        self._threaded = threaded
+        self._lock = threading.Lock()
+        self._results = queue.Queue()
+        self._stop_event = None
+        self._address = 0
+        self._setpoint = (0, 0)
+        self._setpoint_time = 0.0
+        self._writes = []
+        self._count = 0
+
+    @property
+    def running(self) -> bool:
+        return self._stop_event is not None
+
+    def start(self, address: int, target: int, torque: int = 0):
+        self.stop()
+        with self._lock:
+            self._address = address
+            self._setpoint = (target, torque)
+            self._setpoint_time = time.monotonic()
+            self._writes = []
+            self._count = 0
+        # Each run owns its stop event, so a quick stop/start never revives the old thread.
+        self._stop_event = threading.Event()
+        if self._threaded:
+            threading.Thread(target=self._run, args=(self._stop_event,), name="impedance-stream",
+                             daemon=True).start()
+
+    def stop(self):
+        if self._stop_event is not None:
+            self._stop_event.set()
+            self._stop_event = None
+
+    def set_setpoint(self, target: int, torque: int):
+        with self._lock:
+            self._setpoint = (target, torque)
+            self._setpoint_time = time.monotonic()
+
+    def queue_writes(self, writes):
+        with self._lock:
+            self._writes.extend(writes)
+
+    def drain(self):
+        """Return (kind, payload) tuples produced since the last call; kind is "values" or "error"."""
+        items = []
+        while True:
+            try:
+                items.append(self._results.get_nowait())
+            except queue.Empty:
+                return items
+
+    def cycle(self):
+        with self._lock:
+            if time.monotonic() - self._setpoint_time > self._max_setpoint_age_s:
+                return
+            address = self._address
+            target, torque = self._setpoint
+            writes, self._writes = self._writes, []
+            read_back = self._count % self._read_every == 0
+            self._count += 1
+        serial = self._serial
+        try:
+            for prop, value in writes:
+                serial.write_property(address, prop, value)
+            serial.send_command(address, p.Cmd.MOTION_POS_COMMAND, target)
+            serial.send_command(address, p.Cmd.MOTION_TORQUE_COMMAND, torque)
+            if read_back:
+                self._results.put(("values", {
+                    prop: serial.read_property(address, prop)
+                    for prop in (p.Prop.MULTI_TURN_ENCODER, p.Prop.IMPEDANCE_JOINT_TORQUE,
+                                 p.Prop.IMPEDANCE_JOINT_VELOCITY, p.Prop.IMPEDANCE_STATUS)}))
+        except Exception as exc:  # reported to the UI; streaming continues
+            self._results.put(("error", exc))
+
+    def _run(self, stop_event):
+        deadline = time.monotonic()
+        while not stop_event.is_set():
+            self.cycle()
+            deadline += self._period_s
+            delay = deadline - time.monotonic()
+            if delay > 0:
+                stop_event.wait(delay)
+            else:
+                deadline = time.monotonic()  # overran (e.g. a read timeout): resync instead of bursting
+
+
+class ImpedancePanel(ttk.Frame):
+    """Joint impedance (control mode 7) driven by an XInput gamepad.
+
+    Left stick X: position around the home point, left stick Y: feedforward torque,
+    right stick Y / X: raise or lower Kp / Kd, A: start, B: stop (disarm), X: hold here.
+    """
+
+    SLIDERS = (
+        ("kp", "Kp (N\u00b7m/rad)", 0.0, 50.0, 5.0, "%.2f"),
+        ("kd", "Kd (N\u00b7m\u00b7s/rad)", 0.0, 2.0, 0.1, "%.3f"),
+        ("torque_limit", "Torque limit (N\u00b7m)", 0.0, 10.0, 1.0, "%.2f"),
+        ("position_range", "Stick position range (rad)", 0.0, math.pi, 0.5, "%.2f"),
+        ("torque_range", "Stick torque range (N\u00b7m)", 0.0, 5.0, 0.5, "%.2f"),
+    )
+
+    def __init__(self, parent, ctx, gamepad=None, streamer=None):
+        super().__init__(parent, padding=4)
+        self.ctx = ctx
+        if gamepad is None:
+            from gamepad import Gamepad
+            gamepad = Gamepad()
+        self.gamepad = gamepad
+        self.streamer = streamer or ImpedanceStreamer(ctx.serial)
+
+        self.streaming = False
+        self.home = 0
+        self.measured = {}
+        self._busy = False
+        self._gains_dirty = False
+        self._last_gain_write = 0.0
+        self._last_tick = None
+        self._prev_buttons = frozenset()
+        self._stick = (0.0, 0.0)
+
+        self.vars = {}
+        self._value_labels = {}
+        self.gear_var = tk.DoubleVar(value=16.0)
+        self.watchdog_var = tk.IntVar(value=200)
+
+        buttons = ttk.Frame(self)
+        buttons.pack(fill="x")
+        ttk.Button(buttons, text="Start (A)", command=self.start).pack(side="left")
+        ttk.Button(buttons, text="Stop (B)", command=self.stop).pack(side="left", padx=4)
+        ttk.Button(buttons, text="Hold here (X)", command=self.hold_here).pack(side="left")
+        self.state_label = ttk.Label(buttons, text="Stopped", foreground="#b00000",
+                                     font=("TkDefaultFont", 9, "bold"))
+        self.state_label.pack(side="left", padx=8)
+
+        gains = ttk.Frame(self)
+        gains.pack(fill="x", pady=(4, 0))
+        for row, (key, label, low, high, default, fmt) in enumerate(self.SLIDERS):
+            var = tk.DoubleVar(value=default)
+            self.vars[key] = var
+            ttk.Label(gains, text=label).grid(row=row, column=0, sticky="w")
+            ttk.Scale(gains, from_=low, to=high, variable=var, orient="horizontal",
+                      command=lambda _v, k=key: self._on_slider(k)).grid(row=row, column=1, sticky="we", padx=4)
+            value_label = ttk.Label(gains, width=7, text=fmt % default)
+            value_label.grid(row=row, column=2, sticky="e")
+            self._value_labels[key] = (value_label, fmt)
+        gains.columnconfigure(1, weight=1)
+
+        extra = ttk.Frame(self)
+        extra.pack(fill="x", pady=2)
+        ttk.Label(extra, text="Gear ratio").pack(side="left")
+        ttk.Spinbox(extra, from_=1, to=200, increment=1, textvariable=self.gear_var, width=5).pack(side="left",
+                                                                                                    padx=(2, 10))
+        ttk.Label(extra, text="Watchdog (ms)").pack(side="left")
+        ttk.Spinbox(extra, from_=0, to=10000, increment=50, textvariable=self.watchdog_var, width=6,
+                    command=self._mark_gains_dirty).pack(side="left", padx=2)
+
+        view = ttk.Frame(self)
+        view.pack(fill="x", pady=(2, 0))
+        self.dial = tk.Canvas(view, width=150, height=150, background="white", highlightthickness=1,
+                              highlightbackground="#aaa")
+        self.dial.pack(side="left")
+        info = ttk.Frame(view)
+        info.pack(side="left", fill="y", padx=(8, 0))
+        self.readout_label = ttk.Label(info, justify="left", font=("TkFixedFont", 9))
+        self.readout_label.pack(anchor="w")
+        pad = ttk.Frame(view)
+        pad.pack(side="left", fill="y", padx=(12, 0))
+        self.pad_label = ttk.Label(pad)
+        self.pad_label.pack(anchor="w")
+        self.sticks = tk.Canvas(pad, width=150, height=64, highlightthickness=0)
+        self.sticks.pack(anchor="w", pady=(4, 0))
+        ttk.Label(pad, foreground="#555", justify="left",
+                  text="L-stick X: position around home\nL-stick Y: feedforward torque\n"
+                       "R-stick Y / X: Kp / Kd up-down\nA start   B stop (disarm)   X hold here"
+                  ).pack(anchor="w", pady=(4, 0))
+        self._redraw()
+
+    # -- parameters ---------------------------------------------------------
+
+    def _value(self, key) -> float:
+        try:
+            return float(self.vars[key].get())
+        except (tk.TclError, ValueError):
+            return 0.0
+
+    def _gear_ratio(self) -> float:
+        try:
+            return max(1.0, float(self.gear_var.get()))
+        except (tk.TclError, ValueError):
+            return 1.0
+
+    def _watchdog_ms(self) -> int:
+        try:
+            return max(0, min(10000, int(self.watchdog_var.get())))
+        except (tk.TclError, ValueError):
+            return 200
+
+    def _on_slider(self, key):
+        label, fmt = self._value_labels[key]
+        label.configure(text=fmt % self._value(key))
+        if key in ("kp", "kd", "torque_limit"):
+            self._mark_gains_dirty()
+
+    def _mark_gains_dirty(self):
+        self._gains_dirty = True
+
+    def _gain_writes(self):
+        return [(p.Prop.IMPEDANCE_KP, int(round(self._value("kp") * 1e3))),
+                (p.Prop.IMPEDANCE_KD, int(round(self._value("kd") * 1e6))),
+                (p.Prop.IMPEDANCE_TORQUE_LIMIT, int(round(self._value("torque_limit") * 1e3))),
+                (p.Prop.IMPEDANCE_WATCHDOG_MS, self._watchdog_ms())]
+
+    def _sync_arm_indicator(self, address: int, armed: bool):
+        panel = getattr(self.ctx, "telemetry_panel", None)
+        if panel is not None:
+            panel.set_confirmed_armed(address, armed)
+
+    # -- actions ------------------------------------------------------------
+
+    def start(self):
+        serial = self.ctx.serial
+        if not serial.is_connected:
+            self.ctx.log("Impedance start failed: not connected.")
+            return
+        if self.streaming or self._busy:
+            return
+        address = self.ctx.device_address()
+        writes = self._gain_writes()
+        self._busy = True
+        self._gains_dirty = False
+
+        def job():
+            for prop, value in writes:
+                serial.write_property(address, prop, value)
+            serial.write_property(address, p.Prop.DEV_CONTROL_MODE, int(p.ControllerType.IMPEDANCE))
+            home = serial.read_property(address, p.Prop.MULTI_TURN_ENCODER)
+            serial.set_armed(address, True)
+            return home
+
+        def done(home):
+            self._busy = False
+            self.home = home
+            self.measured = {p.Prop.MULTI_TURN_ENCODER: home}
+            self.streaming = True
+            self.streamer.start(address, home)
+            self._sync_arm_indicator(address, True)
+            self.ctx.log("TX > Impedance started (mode 7, armed), home = %d" % home)
+            self._redraw()
+
+        def failed(exc):
+            self._busy = False
+            self.ctx.log("Impedance start failed: %s" % exc)
+
+        self.ctx.worker.submit(job, done, failed)
+
+    def stop(self):
+        was_streaming = self.streaming
+        self.streaming = False
+        self.streamer.stop()
+        self._redraw()
+        if not self.ctx.serial.is_connected:
+            return
+        address = self.ctx.device_address()
+
+        def done(_r):
+            self._sync_arm_indicator(address, False)
+            if was_streaming:
+                self.ctx.log("TX > Impedance stopped (disarmed)")
+
+        self.ctx.worker.submit(lambda: self.ctx.serial.set_armed(address, False), done,
+                               lambda exc: self.ctx.log("Impedance stop failed: %s" % exc))
+
+    def hold_here(self):
+        if not self.streaming:
+            return
+        address = self.ctx.device_address()
+
+        def done(position):
+            self.home = position
+            self.ctx.log("Impedance home set to %d" % position)
+
+        self.ctx.worker.submit(lambda: self.ctx.serial.read_property(address, p.Prop.MULTI_TURN_ENCODER), done,
+                               lambda exc: self.ctx.log("Hold here failed: %s" % exc))
+
+    # -- periodic -----------------------------------------------------------
+
+    def tick(self, now: float):
+        """Called every GUI tick, whether or not the tab is visible, so streaming never stalls."""
+        dt = 0.0 if self._last_tick is None else max(0.0, min(0.1, now - self._last_tick))
+        self._last_tick = now
+
+        state = self.gamepad.poll()
+        if state is not None:
+            self._handle_gamepad(state, dt)
+        else:
+            self._prev_buttons = frozenset()
+            self._stick = (0.0, 0.0)
+
+        if not self.ctx.serial.is_connected:
+            if self.streaming:
+                self.streaming = False
+                self.streamer.stop()
+                self.ctx.log("Impedance streaming stopped: disconnected.")
+        elif self.streaming:
+            self._update_stream(now)
+        elif not self._busy and self._gains_dirty and now - self._last_gain_write >= IMPEDANCE_GAIN_WRITE_INTERVAL_S:
+            self._last_gain_write = now
+            self._write_gains()
+        self._redraw(state)
+
+    def _handle_gamepad(self, state, dt):
+        pressed = state.buttons - self._prev_buttons
+        self._prev_buttons = state.buttons
+        if "B" in pressed:
+            self.stop()
+        elif "A" in pressed:
+            self.start()
+        elif "X" in pressed:
+            self.hold_here()
+        self._stick = (state.lx, state.ly)
+
+        for key, stick in (("kp", state.ry), ("kd", state.rx)):
+            if stick:
+                maximum = next(s[3] for s in self.SLIDERS if s[0] == key)
+                self.vars[key].set(ramp_gain(self._value(key), stick, maximum, dt))
+                self._on_slider(key)
+
+    def _update_stream(self, now: float):
+        """Publish the latest setpoint to the streamer thread and apply its read-back results."""
+        target, torque = impedance_setpoint(self._stick[0], self._stick[1], self.home,
+                                            self._value("position_range"), self._value("torque_range"),
+                                            self._gear_ratio())
+        self.streamer.set_setpoint(target, torque)
+        if self._gains_dirty and now - self._last_gain_write >= IMPEDANCE_GAIN_WRITE_INTERVAL_S:
+            self._last_gain_write = now
+            self._gains_dirty = False
+            self.streamer.queue_writes(self._gain_writes())
+
+        for kind, payload in self.streamer.drain():
+            if kind == "error":
+                self.ctx.log("Impedance stream failed: %s" % payload)
+                continue
+            self.measured = payload
+            if payload.get(p.Prop.IMPEDANCE_STATUS) == 3 and self.streaming:
+                self.streaming = False
+                self.streamer.stop()
+                self._sync_arm_indicator(self.ctx.device_address(), False)
+                self.ctx.log("Impedance watchdog disarmed the driver.")
+                break
+
+    def shutdown(self):
+        self.streamer.stop()
+
+    def _write_gains(self):
+        serial = self.ctx.serial
+        address = self.ctx.device_address()
+        writes = self._gain_writes()
+        self._gains_dirty = False
+        self._busy = True
+
+        def job():
+            for prop, value in writes:
+                serial.write_property(address, prop, value)
+
+        def finished(_r=None):
+            self._busy = False
+
+        def failed(exc):
+            finished()
+            self.ctx.log("Impedance gain write failed: %s" % exc)
+
+        self.ctx.worker.submit(job, finished, failed)
+
+    # -- drawing ------------------------------------------------------------
+
+    def _redraw(self, state=None):
+        if self.streaming:
+            self.state_label.configure(text="Streaming", foreground="#007000")
+        else:
+            self.state_label.configure(text="Stopped", foreground="#b00000")
+
+        counts_per_rad = counts_per_joint_rad(self._gear_ratio())
+        target_rad = self._stick[0] * self._value("position_range")
+        measured = self.measured
+        encoder = measured.get(p.Prop.MULTI_TURN_ENCODER)
+        actual_rad = None if encoder is None else (encoder - self.home) / counts_per_rad
+
+        def show(prop, scale, fmt):
+            value = measured.get(prop)
+            return "--" if value is None else fmt % (p.to_int32(value) * scale)
+
+        status = measured.get(p.Prop.IMPEDANCE_STATUS)
+        self.readout_label.configure(text=(
+            "Target  : %+.3f rad\n" % target_rad +
+            "Actual  : %s rad\n" % ("--" if actual_rad is None else "%+.3f" % actual_rad) +
+            "Torque  : %s N\u00b7m\n" % show(p.Prop.IMPEDANCE_JOINT_TORQUE, 1e-3, "%+.3f") +
+            "Velocity: %s rad/s\n" % show(p.Prop.IMPEDANCE_JOINT_VELOCITY, 1e-3, "%+.3f") +
+            "Feedfwd : %+.2f N\u00b7m\n" % (self._stick[1] * self._value("torque_range")) +
+            "Status  : %s" % IMPEDANCE_STATUS_TEXT.get(status, "--")))
+
+        if not self.gamepad.available:
+            pad_text = "Gamepad: XInput not available"
+        elif state is None:
+            pad_text = "Gamepad: not found (set F710 switch to X)"
+        else:
+            pad_text = "Gamepad: connected"
+        self.pad_label.configure(text=pad_text)
+
+        self._draw_dial(target_rad, actual_rad)
+        self._draw_sticks(state)
+
+    def _draw_dial(self, target_rad, actual_rad):
+        c = self.dial
+        c.delete("all")
+        cx, cy, r = 75, 75, 62
+        span = self._value("position_range")
+        if span > 0:
+            # Angles are drawn from "down" (hanging leg), positive counter-clockwise.
+            start = -90 - math.degrees(span)
+            c.create_arc(cx - r, cy - r, cx + r, cy + r, start=start, extent=2 * math.degrees(span),
+                         style="pieslice", fill="#eef4ff", outline="#c8d6f0")
+        c.create_oval(cx - r, cy - r, cx + r, cy + r, outline="#999")
+
+        def needle(angle, color, width):
+            x = cx + r * math.sin(angle)
+            y = cy + r * math.cos(angle)
+            c.create_line(cx, cy, x, y, fill=color, width=width, capstyle="round")
+
+        needle(target_rad, "#999999", 2)
+        if actual_rad is not None:
+            needle(actual_rad, "#1060d0", 4)
+        c.create_oval(cx - 4, cy - 4, cx + 4, cy + 4, fill="#333")
+        c.create_text(4, 4, anchor="nw", text="target", fill="#888", font=("TkDefaultFont", 7))
+        c.create_text(4, 14, anchor="nw", text="actual", fill="#1060d0", font=("TkDefaultFont", 7))
+
+    def _draw_sticks(self, state):
+        c = self.sticks
+        c.delete("all")
+        size = 56
+        for index, (label, x, y) in enumerate((("L", state.lx if state else 0.0, state.ly if state else 0.0),
+                                                ("R", state.rx if state else 0.0, state.ry if state else 0.0))):
+            left = 4 + index * (size + 20)
+            c.create_rectangle(left, 4, left + size, 4 + size, outline="#999")
+            c.create_text(left + size + 8, 10, text=label, fill="#666")
+            px = left + size / 2 + x * size / 2
+            py = 4 + size / 2 - y * size / 2
+            c.create_oval(px - 4, py - 4, px + 4, py + 4, fill="#d04010" if state else "#ccc", outline="")
 
 
 # ---------------------------------------------------------------------------
@@ -851,7 +1352,6 @@ class CoggingPanel(ttk.Frame):
 # ---------------------------------------------------------------------------
 
 class TorqueCalibrationPanel(ttk.Frame):
-    MOTOR_SAMPLE_INTERVAL_S = 0.1
     PLOT_REFRESH_INTERVAL_S = 0.1
     PLOT_WINDOW_S = 60.0
     PLOT_CAPACITY = 6000
@@ -862,8 +1362,7 @@ class TorqueCalibrationPanel(ttk.Frame):
         self._poll_busy = False
         self._connection_busy = False
         self._grams = None
-        self._motor_read_busy = False
-        self._next_motor_poll = 0.0
+        self.plot_enabled_var = tk.BooleanVar(value=False)
         self._last_plot_refresh = 0.0
         self._plot_start = time.monotonic()
         self._external_times = deque(maxlen=self.PLOT_CAPACITY)
@@ -902,6 +1401,9 @@ class TorqueCalibrationPanel(ttk.Frame):
 
         reading = ttk.LabelFrame(self, text="Live reading", padding=8)
         reading.pack(fill="x", pady=(12, 0))
+        ttk.Checkbutton(reading, text="Enable", variable=self.plot_enabled_var,
+                        command=self._on_plot_enabled_changed).grid(
+            row=0, column=3, rowspan=2, sticky="w", padx=(16, 0))
         ttk.Label(reading, text="Arm length").grid(row=0, column=0, sticky="w")
         self.arm_length_var = tk.StringVar(value="10")
         ttk.Entry(reading, textvariable=self.arm_length_var, width=10).grid(
@@ -1009,17 +1511,6 @@ class TorqueCalibrationPanel(ttk.Frame):
             self._poll_busy = True
             self.ctx.worker.submit(serial.poll_lines, self._on_sensor_lines, self._on_poll_error)
 
-        driver_serial = self.ctx.serial
-        if (driver_serial.is_connected and not self._motor_read_busy
-                and now >= self._next_motor_poll):
-            address = self.ctx.device_address()
-            self._motor_read_busy = True
-            self._next_motor_poll = now + self.MOTOR_SAMPLE_INTERVAL_S
-            self.ctx.worker.submit(
-                lambda: driver_serial.read_property(address, p.Prop.MOTION_TORQUE),
-                self._on_motor_torque,
-                self._on_motor_torque_error)
-
         if (self._plot_dirty and self.winfo_ismapped()
                 and now - self._last_plot_refresh >= self.PLOT_REFRESH_INTERVAL_S):
             self._last_plot_refresh = now
@@ -1031,10 +1522,11 @@ class TorqueCalibrationPanel(ttk.Frame):
             grams = parse_grams(line)
             if grams is not None:
                 self._grams = grams
-                self._external_times.append(time.monotonic() - self._plot_start)
-                self._external_grams.append(grams)
+                if self.plot_enabled_var.get():
+                    self._external_times.append(time.monotonic() - self._plot_start)
+                    self._external_grams.append(grams)
+                    self._plot_dirty = True
                 self._update_reading()
-                self._plot_dirty = True
 
     def _on_poll_error(self, exc):
         self._poll_busy = False
@@ -1051,19 +1543,24 @@ class TorqueCalibrationPanel(ttk.Frame):
         self.connect_button.configure(text="Connect", state="normal")
         self.status_label.configure(text="Disconnected after read error")
 
-    def _on_motor_torque(self, raw_torque):
-        self._motor_read_busy = False
-        self._motor_times.append(time.monotonic() - self._plot_start)
-        self._motor_raw.append(float(raw_torque))
-        self._plot_dirty = True
-
-    def _on_motor_torque_error(self, exc):
-        self._motor_read_busy = False
-        self._next_motor_poll = time.monotonic() + 1.0
-        self.ctx.log("Motor torque plot read failed: %s" % exc)
+    def on_motor_torque(self, raw_torque):
+        if self.plot_enabled_var.get():
+            self._motor_times.append(time.monotonic() - self._plot_start)
+            self._motor_raw.append(float(raw_torque))
+            self._plot_dirty = True
 
     def _on_calibration_changed(self, *_args):
         self._update_reading()
+        self._plot_dirty = True
+
+    def _on_plot_enabled_changed(self):
+        enabled = self.plot_enabled_var.get()
+        if enabled:
+            self._plot_start = time.monotonic()
+            self._external_times.clear()
+            self._external_grams.clear()
+            self._motor_times.clear()
+            self._motor_raw.clear()
         self._plot_dirty = True
 
     def _update_reading(self, *_args):
@@ -1129,10 +1626,13 @@ class TelemetryPanel(CollapsiblePanel):
     RATES = (1, 10, 50)
 
     def __init__(self, parent, ctx, **kwargs):
-        super().__init__(parent, "Telemetry", **kwargs)
+        super().__init__(parent, "Telemetry / Driver Status", **kwargs)
         self.ctx = ctx
         self.auto_refresh = False
-        self.armed = False
+        self.armed = None
+        self._armed_address = None
+        self._arm_pending = False
+        self.driver_status = None
         self.rate_var = tk.IntVar(value=10)
 
         controls = ttk.Frame(self.body)
@@ -1191,23 +1691,44 @@ class TelemetryPanel(CollapsiblePanel):
         if not self.ctx.serial.is_connected:
             self.ctx.log("Arm/Disarm failed: not connected.")
             return
+        if self._arm_pending:
+            return
         address = self.ctx.device_address()
-        arming = not self.armed
-        job = (lambda: self.ctx.serial.arm(address)) if arming else (lambda: self.ctx.serial.disarm(address))
+        arming = self.armed is False and address == self._armed_address
+        self._arm_pending = True
 
         def done(_r):
-            self.armed = arming
-            self.ctx.log("TX > %s" % ("Arm" if arming else "Disarm"))
+            self._arm_pending = False
+            self.set_confirmed_armed(address, arming)
+            self.ctx.log("Driver %d confirmed %s." % (address, "armed" if arming else "disarmed"))
+
+        def failed(exc):
+            self._arm_pending = False
+            self.set_confirmed_armed(address, None)
+            self.ctx.log("Arm/Disarm failed: %s" % exc)
+
+        self.ctx.worker.submit(lambda: self.ctx.serial.set_armed(address, arming), done, failed)
+
+    def set_confirmed_armed(self, address, armed):
+        if self.ctx.serial.is_connected and address == self.ctx.device_address():
+            self._armed_address = address
+            self.armed = armed
             self._update_buttons()
 
-        self.ctx.worker.submit(job, done, lambda exc: self.ctx.log("Arm/Disarm failed: %s" % exc))
+    def set_driver_status(self, status):
+        self.driver_status = status
+        self.armed = None if status is None else status.is_armed
+        self._armed_address = None if status is None else self.ctx.device_address()
+        self._update_buttons()
+        self.refresh()
 
     def _update_buttons(self):
         self.auto_button.configure(text="Auto-Refresh: %s" % ("ON" if self.auto_refresh else "OFF"))
         self.logging_button.configure(text="Logging: %s" % ("ON" if self.ctx.logging_enabled else "OFF"))
-        color, active = ("#008000", "#1a9a1a") if self.armed else ("#800000", "#9a1a1a")
+        colors = {True: ("#008000", "#1a9a1a"), False: ("#800000", "#9a1a1a"), None: ("#555", "#777")}
+        color, active = colors[self.armed]
         self.header_arm.itemconfigure(self._arm_circle, fill=color, activefill=active)
-        self.header_arm.itemconfigure(self._arm_text, text="Disarm" if self.armed else "Arm")
+        self.header_arm.itemconfigure(self._arm_text, text="Arm" if self.armed is False else "Disarm")
 
     def refresh(self):
         t = self.ctx.telemetry
@@ -1215,11 +1736,17 @@ class TelemetryPanel(CollapsiblePanel):
         def fmt(name, pattern):
             return (pattern % t.last(name)) if t.has(name) else "--"
 
+        status = self.driver_status
+        voltage = "%.2f" % status.bus_voltage if status is not None else "--"
+        current = "%.2f" % status.motor_current if status is not None else "--"
+        temperature = "%d" % status.motor_temperature if status is not None else "--"
+        error = str(status.error_code) if status is not None else "--"
+        arm_state = {True: "Armed", False: "Disarmed", None: "Unknown"}[self.armed]
         self.values_label.configure(
-            text="Bus Voltage: %s V   Motor Current: %s A   PWM: %s %%   Driver Temp: %s \u00b0C   "
-                 "Motor Temp: %s \u00b0C" % (fmt("bus_voltage", "%.2f"), fmt("current", "%.2f"),
-                                            fmt("pwm_percent", "%.1f"), fmt("driver_temp", "%.1f"),
-                                            fmt("motor_temp", "%.1f")))
+            text="Bus Voltage: %s V   Motor Current: %s A   Motor Temp: %s \u00b0C (placeholder)   "
+                 "Error Code: %s   Driver: %s\nPWM: %s %%   Driver Temp: %s \u00b0C"
+                 % (voltage, current, temperature, error, arm_state,
+                    fmt("pwm_percent", "%.1f"), fmt("driver_temp", "%.1f")))
         self.encoder_label.configure(
             text="Encoder (multi-turn): %s   Speed: %s   Torque: %s"
                  % (fmt("multi_turn_encoder", "%d"), fmt("speed", "%d"), fmt("torque", "%d")))

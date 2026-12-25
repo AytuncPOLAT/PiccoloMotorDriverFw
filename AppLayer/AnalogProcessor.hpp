@@ -11,12 +11,21 @@ extern "C"
 #include "SystemData.hpp"
 #include "GateDriver.hpp"
 #include "SignalProcessing.hpp"
+#include "BoardConfig/BoardConfig.h"
 
 namespace AppLayer
 {
 	class AnalogProcessor
 	{
 	public:
+#if defined(GATE_DRIVER_DRV8353S)
+		static constexpr float CURRENT_UNITS_PER_AMP = 100.0f;
+#elif defined(GATE_DRIVER_DRV8316R)
+		static constexpr float CURRENT_UNITS_PER_AMP = 1200.0f;
+#else
+#error "Unsupported gate driver current-sense conversion"
+#endif
+
 		AnalogProcessor(HardwareLayer::AdcDriver& adcRef,
 				Common::SystemData& systemDataRef,
 				HardwareLayer::GateDriver& drvRef);

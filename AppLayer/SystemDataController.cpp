@@ -34,6 +34,10 @@ void SystemDataController::TaskThread(void *argument)
 				objectHandle->DataReadResponse(packet);
 				break;
 
+			case Common::CMD_TYPE::READ_REALTIME:
+				objectHandle->ReadDriverStatus(packet);
+				break;
+
 			case Common::CMD_TYPE::WRITE_TO_DEVICE:
 
 				uint32_t data;
@@ -52,14 +56,20 @@ void SystemDataController::TaskThread(void *argument)
 
 			case Common::CMD_TYPE::MOTION_POS_COMMAND:
 				memcpy(&objectHandle->systemData.realtimeData.position, &packet.frame.canFrame.data[0], sizeof(uint32_t));
+				objectHandle->motorControl.GetImpedanceController().OnMotionCommand(
+					Common::CMD_TYPE::MOTION_POS_COMMAND, objectHandle->systemData.realtimeData.position);
 				break;
 
 			case Common::CMD_TYPE::MOTION_SPEED_COMMAND:
 				memcpy(&objectHandle->systemData.realtimeData.speed, &packet.frame.canFrame.data[0], sizeof(uint32_t));
+				objectHandle->motorControl.GetImpedanceController().OnMotionCommand(
+					Common::CMD_TYPE::MOTION_SPEED_COMMAND, objectHandle->systemData.realtimeData.speed);
 				break;
 
 			case Common::CMD_TYPE::MOTION_TORQUE_COMMAND:
 				memcpy(&objectHandle->systemData.realtimeData.torque, &packet.frame.canFrame.data[0], sizeof(uint32_t));
+				objectHandle->motorControl.GetImpedanceController().OnMotionCommand(
+					Common::CMD_TYPE::MOTION_TORQUE_COMMAND, objectHandle->systemData.realtimeData.torque);
 				break;
 
 			case Common::CMD_TYPE::DRIVER_ARM:
@@ -181,7 +191,6 @@ bool SystemDataController::LoadSystemDataFromStorage()
 	{
 		// This word was reserved in older configurations; only an explicit 1 enables inversion.
 		systemData.configurationData.inverseTorque = systemData.configurationData.inverseTorque == 1U ? 1U : 0U;
-		systemData.configurationData.inverseEncoder = systemData.configurationData.inverseEncoder == 1U ? 1U : 0U;
 		if (systemData.configurationData.antiCoggingTorquePercentage > 100U)
 		{
 			systemData.configurationData.antiCoggingTorquePercentage = 0U;
@@ -294,6 +303,15 @@ void SystemDataController::WriteGateDriverSetting(Common::PROPERTY property, uin
 
 void SystemDataController::DataReadResponse(Common::CommPacket packet)
 {
+	uint32_t impedanceValue = 0;
+	if (motorControl.GetImpedanceController().ReadProperty(
+			(Common::PROPERTY)packet.frame.canFrame.registerAddress, impedanceValue))
+	{
+		memcpy(packet.frame.canFrame.data, &impedanceValue, sizeof(impedanceValue));
+		communication.Respond(packet);
+		return;
+	}
+
 	switch((Common::PROPERTY)packet.frame.canFrame.registerAddress)
 	{
 	case Common::PROPERTY::FLASH_MAGIC:
@@ -389,7 +407,7 @@ void SystemDataController::DataReadResponse(Common::CommPacket packet)
 		break;
 
 	case Common::PROPERTY::DC_BUS_VOLTAGE:
-		memcpy(&packet.frame.canFrame.data[0], &systemData.realtimeData.dcBusVoltage, sizeof(uint32_t));
+		memcpy(packet.frame.canFrame.data, &systemData.realtimeData.driverStatus.busVoltage, sizeof(int32_t));
 		break;
 
 	case Common::PROPERTY::MULTI_TURN_ENCODER:	
@@ -498,9 +516,6 @@ void SystemDataController::DataReadResponse(Common::CommPacket packet)
 	case Common::PROPERTY::INVERSE_TORQUE:
 		memcpy(&packet.frame.canFrame.data[0], &systemData.configurationData.inverseTorque, sizeof(uint32_t));
 		break;
-	case Common::PROPERTY::INVERSE_ENCODER:
-		memcpy(&packet.frame.canFrame.data[0], &systemData.configurationData.inverseEncoder, sizeof(uint32_t));
-		break;
 
 	case Common::PROPERTY::GATE_HS_SOURCE:
 		memcpy(packet.frame.canFrame.data, &systemData.configurationData.gateDriver.highSideSource, sizeof(uint32_t));
@@ -530,13 +545,36 @@ void SystemDataController::DataReadResponse(Common::CommPacket packet)
 	case Common::PROPERTY::GATE_CONFIG_STATUS:
 		memcpy(packet.frame.canFrame.data, &systemData.realtimeData.gateConfigStatus, sizeof(int32_t));
 		break;
+	default:
+		break;
 	}
 
 	communication.Respond(packet);
 }
 
+void SystemDataController::ReadDriverStatus(Common::CommPacket packet)
+{
+	const auto& status = systemData.realtimeData.driverStatus;
+	int32_t value;
+	switch (static_cast<Common::PROPERTY>(packet.frame.canFrame.registerAddress))
+	{
+	case Common::PROPERTY::DC_BUS_VOLTAGE: value = status.busVoltage; break;
+	case Common::PROPERTY::MOTOR_CURRENT: value = status.motorCurrent; break;
+	case Common::PROPERTY::MOTOR_TEMPERATURE: value = status.motorTemperature; break;
+	case Common::PROPERTY::ERROR_CODE: value = static_cast<int32_t>(status.errorCode); break;
+	case Common::PROPERTY::IS_ARMED: value = status.isArmed ? 1 : 0; break;
+	default: return;
+	}
+	memcpy(packet.frame.canFrame.data, &value, sizeof(value));
+	communication.Respond(packet);
+}
+
 void SystemDataController::WriteToRam(Common::PROPERTY property, uint32_t newValue)
 {
+	if (motorControl.GetImpedanceController().WriteProperty(property, newValue))
+	{
+		return;
+	}
 	if (Common::IsGateDriverSetting(property))
 	{
 		WriteGateDriverSetting(property, newValue);
@@ -565,7 +603,11 @@ void SystemDataController::WriteToRam(Common::PROPERTY property, uint32_t newVal
 		break;
 
 	case Common::PROPERTY::DC_BUS_VOLTAGE:
-		// dcBusVoltage is updated by Telemetry and is read-only over the bus
+	case Common::PROPERTY::MOTOR_CURRENT:
+	case Common::PROPERTY::MOTOR_TEMPERATURE:
+	case Common::PROPERTY::ERROR_CODE:
+	case Common::PROPERTY::IS_ARMED:
+		// Driver status is read-only over the bus.
 		break;
 
 	case Common::PROPERTY::MOTION_SPEED_SETPOINT:
@@ -664,13 +706,6 @@ void SystemDataController::WriteToRam(Common::PROPERTY property, uint32_t newVal
 
 	case Common::PROPERTY::INVERSE_TORQUE:
 		systemData.configurationData.inverseTorque = newValue != 0U ? 1U : 0U;
-		break;
-	case Common::PROPERTY::INVERSE_ENCODER:
-		if (systemData.configurationData.inverseEncoder != (newValue != 0U ? 1U : 0U))
-		{
-			motorControl.SetArmed(false);
-			systemData.configurationData.inverseEncoder = newValue != 0U ? 1U : 0U;
-		}
 		break;
 	case Common::PROPERTY::CURRENT_AMPLIFIER_GAIN:
 	case Common::PROPERTY::GATE_HS_SOURCE:

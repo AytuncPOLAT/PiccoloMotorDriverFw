@@ -33,6 +33,12 @@ namespace
 	static_assert((Common::COGGING_MAP_SIZE * sizeof(int32_t)) % FLASH_WORD_BYTES == 0U,
 		"Cogging map size must be flashword aligned");
 
+	// Flash erase changes memory behind the D-cache; drop stale cached lines before reading.
+	void InvalidateFlashDataCache(uint32_t address, uint32_t size)
+	{
+		SCB_InvalidateDCache_by_Addr(reinterpret_cast<void*>(address), static_cast<int32_t>(size));
+	}
+
 	uint16_t CalculateCoggingMapChecksum(const CoggingMapHeader& header, const int32_t* map)
 	{
 		Common::Crc16 crc;
@@ -51,8 +57,6 @@ FlashStorage::FlashStorage()
 
 Common::ErrorType FlashStorage::EraseUserSector()
 {
-	SCB_DisableICache();
-
 	/* Unlock the Flash to enable the flash control register access *************/
 	HAL_FLASH_Unlock();
 
@@ -90,7 +94,6 @@ Common::ErrorType FlashStorage::SaveCoggingMap(const int32_t* map, int32_t torqu
 	header.torqueMean = torqueMean;
 	header.checksum = CalculateCoggingMapChecksum(header, map);
 
-	SCB_DisableICache();
 	HAL_FLASH_Unlock();
 
 	EraseInitStruct.TypeErase = FLASH_TYPEERASE_SECTORS;
@@ -133,6 +136,8 @@ Common::ErrorType FlashStorage::SaveCoggingMap(const int32_t* map, int32_t torqu
 
 bool FlashStorage::LoadCoggingMap(int32_t* map, int32_t& torqueMean) const
 {
+	InvalidateFlashDataCache(FLASH_COGGING_MAP_START_ADDR,
+		sizeof(CoggingMapHeader) + Common::COGGING_MAP_SIZE * sizeof(int32_t));
 	const auto* header = reinterpret_cast<const CoggingMapHeader*>(FLASH_COGGING_MAP_START_ADDR);
 	if (header->magic != FLASH_COGGING_MAP_MAGIC ||
 		header->version != FLASH_COGGING_MAP_VERSION ||
@@ -155,10 +160,10 @@ bool FlashStorage::LoadCoggingMap(int32_t* map, int32_t& torqueMean) const
 
 Common::ErrorType FlashStorage::ReadFourBytes(uint32_t addressOffset, uint32_t* data)
 {
-	SCB_DisableICache();
 	HAL_FLASH_Unlock();
 
 	address = FLASH_USER_START_ADDR + addressOffset;
+	InvalidateFlashDataCache(address, sizeof(uint32_t));
 	*data = *(uint32_t*)address;
 
 	HAL_FLASH_Lock();
@@ -171,10 +176,10 @@ Common::ErrorType FlashStorage::ReadNBytes(uint32_t addressOffset, uint32_t* dat
 	uint8_t padding = size % wordSize;
 	uint8_t numberOfWords = size / wordSize;
 
-	SCB_DisableICache();
 	HAL_FLASH_Unlock();
 
 	address = FLASH_USER_START_ADDR + addressOffset;
+	InvalidateFlashDataCache(address, size);
 
 	for(uint8_t i = 0; i < numberOfWords; i++)
 	{

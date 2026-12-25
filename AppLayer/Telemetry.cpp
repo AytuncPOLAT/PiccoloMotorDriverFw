@@ -2,11 +2,9 @@
 
 using namespace AppLayer;
 
-Telemetry::Telemetry(Common::SystemData &systemDataRef, AnalogProcessor &analogProcessorRef,
-			 HardwareLayer::IEncoder &rotorEncoderRef)
+Telemetry::Telemetry(Common::SystemData &systemDataRef, AnalogProcessor &analogProcessorRef)
 : systemData(systemDataRef)
 , analogProcessor(analogProcessorRef)
-, rotorEncoder(rotorEncoderRef)
 {
 }
 
@@ -26,10 +24,8 @@ void Telemetry::TelemetryTask(void *argument)
 
 	while(1)
 	{
-		float busVoltage = objectHandle->analogProcessor.GetBusVoltage();
-
-		objectHandle->systemData.realtimeData.dcBusVoltage = (int)busVoltage;
-		//objectHandle->systemData.realtimeData.multiTurnEncoder = objectHandle->rotorEncoder.GetMultiTurnPosition();
+		objectHandle->systemData.realtimeData.driverStatus.busVoltage =
+			static_cast<int32_t>(objectHandle->analogProcessor.GetBusVoltage());
 
 		osDelay(5);
 	}

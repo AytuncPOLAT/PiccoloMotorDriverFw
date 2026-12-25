@@ -1,11 +1,18 @@
 #include "RS485.hpp"
 #include "BoardConfig/BoardConfig.h"
+#include "DmaMemory.hpp"
+#include <cstring>
 
 using namespace HardwareLayer;
 
 namespace
 {
+	constexpr uint32_t RX_DMA_SIZE = 20U;
+	constexpr uint32_t TX_DMA_BUFFER_SIZE = 64U;
+
 	Rs485* global_rs485;
+	DMA_BUFFER uint8_t rxDmaBuffer[64];
+	DMA_BUFFER uint8_t txDmaBuffer[TX_DMA_BUFFER_SIZE];
 }
 
 extern "C"
@@ -37,7 +44,7 @@ extern "C"
 	{
 		if (huart->Instance == UART4)
 		{
-			HAL_UARTEx_ReceiveToIdle_DMA(&global_rs485->huart4, global_rs485->rxBuffer, 20);
+			HAL_UARTEx_ReceiveToIdle_DMA(&global_rs485->huart4, global_rs485->rxBuffer, RX_DMA_SIZE);
 			if(global_rs485->callbackHandle != NULL)
 				global_rs485->callbackHandle->OnReceiveCallback(global_rs485->rxBuffer, Size, global_rs485);
 		}
@@ -45,7 +52,7 @@ extern "C"
 }
 
 Rs485::Rs485()
-: callbackHandle(nullptr)
+: callbackHandle(nullptr), rxBuffer(rxDmaBuffer)
 {
 	global_rs485 = this;
 }
@@ -90,7 +97,7 @@ void Rs485::Init()
 
 	HAL_UARTEx_DisableFifoMode(&huart4);
 
-	HAL_UARTEx_ReceiveToIdle_DMA(&huart4, rxBuffer, 20);
+	HAL_UARTEx_ReceiveToIdle_DMA(&huart4, rxBuffer, RX_DMA_SIZE);
 }
 
 extern "C"
@@ -178,10 +185,16 @@ uint8_t Rs485::Receive(uint8_t *data, uint32_t size)
 
 uint8_t Rs485::Transmit(uint8_t *data, uint32_t size)
 {
-	if (txDoneFlag == true)
+	if (txDoneFlag == true && size <= TX_DMA_BUFFER_SIZE)
 	{
-		HAL_UART_Transmit_DMA(&huart4, data, size);
+		// Callers may pass cacheable RAM; DMA only reads the non-cacheable copy.
+		std::memcpy(txDmaBuffer, data, size);
 		txDoneFlag = false;
+		if (HAL_UART_Transmit_DMA(&huart4, txDmaBuffer, size) != HAL_OK)
+		{
+			txDoneFlag = true;
+			return 1;
+		}
 		return 0;
 	}
 

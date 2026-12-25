@@ -45,7 +45,7 @@ void Common::SystemData::DefaultInitialization()
 	configurationData.motor.positionHomeMax = 1000000;
 	configurationData.antiCoggingTorquePercentage = 0U;
 	configurationData.inverseTorque = 0U;
-	configurationData.inverseEncoder = 0U;
+	configurationData.reservedEncoderWord = 0U;
 	configurationData.gateConfigMagic = Common::GATE_CONFIG_MAGIC;
 	configurationData.gateDriver = Common::DEFAULT_GATE_CONFIG;
 #if defined(GATE_DRIVER_DRV8353S)

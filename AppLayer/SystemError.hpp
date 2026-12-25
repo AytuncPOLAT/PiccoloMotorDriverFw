@@ -5,6 +5,11 @@
 
 class UserInterface;
 
+namespace Common
+{
+struct DriverStatus;
+}
+
 namespace AppLayer
 {
 class MotorControl;
@@ -12,7 +17,8 @@ class MotorControl;
 class SystemError
 {
 public:
-	SystemError(MotorControl& motorControlRef, UserInterface& userInterfaceRef);
+	SystemError(Common::DriverStatus& driverStatusRef, MotorControl& motorControlRef,
+				UserInterface& userInterfaceRef);
 
 	void SetError(Common::ErrorType error);
 	void ClearError();
@@ -20,10 +26,9 @@ public:
 	Common::ErrorType GetError() const;
 
 private:
+	Common::DriverStatus& driverStatus;
 	MotorControl& motorControl;
 	UserInterface& userInterface;
-	Common::ErrorType currentError = Common::ErrorType::OK;
-	bool hasError = false;
 };
 
 } // namespace AppLayer

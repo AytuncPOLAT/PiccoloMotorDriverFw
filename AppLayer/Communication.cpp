@@ -56,12 +56,12 @@ void Communication::RegisterCallback(Common::ICallback::GenericCallback* callbac
 
 void Communication::OnUsbCdcReceive(uint8_t *Buf, uint32_t Len)
 {
-	ProcessFrame(Buf, Len);
+	ProcessStream(usbAssembler, Buf, Len);
 }
 
 void Communication::OnRs485Receive(uint8_t *Buf, uint32_t Len)
 {
-	ProcessFrame(Buf, Len);
+	ProcessStream(rs485Assembler, Buf, Len);
 }
 
 void Communication::OnCanReceive(uint8_t* Buf, uint32_t Len)
@@ -95,53 +95,74 @@ void Communication::OnCanReceive(uint8_t* Buf, uint32_t Len)
 			userInterface.CommActivity();
 		}
 	}
+
+	userInterface.CanBusRxActivity();
 }
 
-void Communication::ProcessFrame(uint8_t *Buf, uint32_t Len)
+void Communication::ProcessStream(FrameAssembler& assembler, const uint8_t *Buf, uint32_t Len)
 {
+	constexpr uint32_t frameSize = sizeof(Common::SerialFrame);
 	BaseType_t xHigherPriorityTaskWoken = pdFALSE;
 
+	for (uint32_t i = 0; i < Len; ++i)
+	{
+		assembler.buffer[assembler.length++] = Buf[i];
+		if (assembler.length < frameSize)
+		{
+			continue;
+		}
+
+		Common::CommPacket packet;
+		if (LoadAndValidateSerialFrame(packet, assembler.buffer, frameSize))
+		{
+			assembler.length = 0;
+			ProcessFrame(packet.frame, xHigherPriorityTaskWoken);
+		}
+		else
+		{
+			// Not aligned to a frame boundary: drop the oldest byte and keep searching.
+			memmove(assembler.buffer, assembler.buffer + 1, frameSize - 1);
+			assembler.length = frameSize - 1;
+		}
+	}
+
+	portYIELD_FROM_ISR(xHigherPriorityTaskWoken);
+}
+
+void Communication::ProcessFrame(const Common::SerialFrame& frame, BaseType_t& xHigherPriorityTaskWoken)
+{
 	Common::CommPacket packet;
 	packet.interface = Common::INTERFACE::USB_CDC;
+	packet.frame = frame;
 
-
-	bool isPacketValid = LoadAndValidateSerialFrame(packet, Buf, Len);
-
-	if(isPacketValid)
+	if(packet.frame.canFrame.messageID == systemData.configurationData.deviceAddress) // Address match, consume the frame
 	{
-		if(packet.frame.canFrame.messageID == systemData.configurationData.deviceAddress) // Address match, consume the frame
+		if(packet.frame.canFrame.command == Common::CMD_TYPE::PING)
 		{
-			if(packet.frame.canFrame.command == Common::CMD_TYPE::PING)
-			{
-				SendPingResponse(packet);
-				userInterface.PingActivity();
-			}
-			else
-			{
-				//remoteCommand.registerAddress = serialPacket.canFrame.registerAddress;
-				//remoteCommand.command = (uint8_t)serialPacket.canFrame.command;
-				//memcpy(remoteCommand.data, serialPacket.canFrame.data, 4);
-				xQueueSendToBackFromISR(Common::packetQueue, &packet, &xHigherPriorityTaskWoken);
-
-				userInterface.CommActivity();
-			}
+			SendPingResponse(packet);
+			userInterface.PingActivity();
 		}
-		else // Redirect to CANBus
+		else
 		{
-			packet.frame.canFrame.flags = 0x01; //First redirection
-
-			//Stamp own address. Target node is going to use it to find the redirecting node.
-			packet.frame.canFrame.sourceID = systemData.configurationData.deviceAddress;
-
-			canBus.AddMessageToTxQueue(packet.frame.canFrame.messageID, (uint8_t*)&packet.frame.canFrame.sourceID);
+			xQueueSendToBackFromISR(Common::packetQueue, &packet, &xHigherPriorityTaskWoken);
 
 			userInterface.CommActivity();
 		}
 	}
+	else // Redirect to CANBus
+	{
+		packet.frame.canFrame.flags = 0x01; //First redirection
 
+		//Stamp own address. Target node is going to use it to find the redirecting node.
+		packet.frame.canFrame.sourceID = systemData.configurationData.deviceAddress;
+
+		canBus.AddMessageToTxQueue(packet.frame.canFrame.messageID, (uint8_t*)&packet.frame.canFrame.sourceID);
+
+		userInterface.CommActivity();
+	}
 }
 
-bool Communication::LoadAndValidateSerialFrame(Common::CommPacket &packet, uint8_t *Buf, uint32_t Len)
+bool Communication::LoadAndValidateSerialFrame(Common::CommPacket &packet, const uint8_t *Buf, uint32_t Len)
 {
 	Common::Crc16 crc;
 
@@ -182,6 +203,7 @@ void Communication::SendPingResponse(Common::CommPacket packet)
 		packet.frame.canFrame.sourceID = systemData.configurationData.deviceAddress;
 
 		canBus.AddMessageToTxQueue(packet.frame.canFrame.messageID, (uint8_t*)&packet.frame.canFrame.sourceID);
+		userInterface.CanBusTxActivity();
 		return;
 	}
 
@@ -203,10 +225,10 @@ void Communication::Respond(Common::CommPacket packet)
 	if(packet.interface == Common::INTERFACE::CAN)
 	{
 		packet.frame.canFrame.flags = 0x02; // Mark return path;
-		packet.frame.canFrame.command = Common::CMD_TYPE::READ_FROM_DEVICE;
 		packet.frame.canFrame.messageID = packet.frame.canFrame.sourceID; //Swap the source address with target address (msgID)
 		packet.frame.canFrame.sourceID = systemData.configurationData.deviceAddress;
 		canBus.AddMessageToTxQueue(packet.frame.canFrame.messageID, (uint8_t*)&packet.frame.canFrame.sourceID);
+		userInterface.CanBusTxActivity();
 	}
 
 	else

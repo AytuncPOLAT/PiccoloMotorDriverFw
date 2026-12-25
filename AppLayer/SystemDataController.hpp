@@ -34,6 +34,7 @@ namespace AppLayer
 		bool LoadSystemDataFromStorage();
 		void OnCallback(uint8_t arg) override;
 		void DataReadResponse(Common::CommPacket packet);
+		void ReadDriverStatus(Common::CommPacket packet);
 
 		void WriteToRam(Common::PROPERTY property, uint32_t newValue);
 		void WriteGateDriverSetting(Common::PROPERTY property, uint32_t newValue);

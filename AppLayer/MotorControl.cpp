@@ -72,12 +72,13 @@ MotorControl::MotorControl(HardwareLayer::MotorPwm& motorPwmRef,
 , quadEncoder(quadEncoderRef)
 , positionCommandFilter(0.01f)
 , parkDFilter(0.01f)
-, parkQFilter(0.01f){
+, parkQFilter(0.01f)
+, impedance(systemDataRef){
 }
 void MotorControl::Init()
 {
 	// Preserve the driver's boot state for current-offset calibration.
-	armed = false;
+	systemData.realtimeData.driverStatus.isArmed = false;
 	// App construction loads flash configuration after MotorControl construction.
 	SetControllerParameters();
 	CalculateMotorParameters();
@@ -104,10 +105,10 @@ Common::ErrorType MotorControl::SetArmed(bool isArmed)
 	if (isArmed && systemError != nullptr && systemError->HasError())
 	{
 		isArmed = false;
-		result = Common::ErrorType::UNDER_VOLTAGE;
+		result = systemError->GetError();
 	}
 #if defined(GATE_DRIVER_DRV8316R)
-	if (isArmed && !armed)
+	if (isArmed && !systemData.realtimeData.driverStatus.isArmed)
 	{
 		// Do not re-enable the bridge with duty values left over from before disarming.
 		motorPwm.SetPwmChannel1Duty(0);
@@ -116,7 +117,7 @@ Common::ErrorType MotorControl::SetArmed(bool isArmed)
 	}
 	gateDriver.SetEnabled(isArmed);
 #endif
-	armed = isArmed;
+	systemData.realtimeData.driverStatus.isArmed = isArmed;
 	if (isArmed && systemData.configurationData.controlMode ==
 		static_cast<uint32_t>(Common::CONTROLLER_TYPE::POSITION))
 	{
@@ -320,6 +321,7 @@ void MotorControl::MotorControlTask(void *argument)
 			uint32_t controlMode = objectHandle->systemData.configurationData.controlMode;
 			const bool coggingCalibrationMode = controlMode ==
 				static_cast<uint32_t>(Common::CONTROLLER_TYPE::COGGING_CALIBRATION);
+			const bool impedanceMode = ImpedanceController::IsImpedanceMode(controlMode);
 			const int rotorPositionCounts = objectHandle->rotorEncoder.GetPosition_Async();
 			const uint16_t coggingMapIndex = static_cast<uint16_t>(
 				(rotorPositionCounts >> 2) & (Common::COGGING_MAP_SIZE - 1U));
@@ -357,12 +359,20 @@ void MotorControl::MotorControlTask(void *argument)
 			}
 			else
 			{
+				// Runs every cycle so the joint velocity estimate stays valid in all modes.
+				bool impedanceDisarmRequest = false;
+				const float impedanceCurrent = objectHandle->impedance.Update(objectHandle->multiturn,
+					objectHandle->systemData.realtimeData.driverStatus.isArmed && impedanceMode, impedanceDisarmRequest);
+				if (impedanceDisarmRequest)
+				{
+					objectHandle->SetArmed(false);
+				}
 
 				if (coggingCalibrationMode && objectHandle->coggingCalibrationActive)
 				{
 					objectHandle->SetCoggingCalibrationMotion(calibrationElapsedMs);
 				}
-				else if(!coggingCalibrationMode && controlMode
+				else if(!coggingCalibrationMode && !impedanceMode && controlMode
 						>= (uint8_t) Common::CONTROLLER_TYPE::POSITION)
 				{
 					//Position Control
@@ -393,7 +403,11 @@ void MotorControl::MotorControlTask(void *argument)
 					objectHandle->speedCommand = objectHandle->systemData.realtimeData.speed;
 				}
 
-				if(objectHandle->systemData.configurationData.controlMode
+				if (impedanceMode)
+				{
+					objectHandle->torqueCommand = impedanceCurrent;
+				}
+				else if(objectHandle->systemData.configurationData.controlMode
 						>= (uint8_t) Common::CONTROLLER_TYPE::SPEED) // Speed control
 				{
 					//Speed Control
@@ -491,6 +505,8 @@ DQZero MotorControl::TorqueLoop(float setTorque, float angleInRadians, ABC phase
 	UpdateSVPWM(abzFw.alpha / 100.0, abzFw.beta / 100.0);
 
 	telemetryMotorCurrent = static_cast<int> (dqzFb.d * 10);
+	systemData.realtimeData.driverStatus.motorCurrent =
+		static_cast<int32_t>(dqzFb.d * (1000.0f / AnalogProcessor::CURRENT_UNITS_PER_AMP));
 
 	return dqzFb; // return the filtered park values
 }
@@ -590,7 +606,6 @@ float MotorControl::RotorAngleInCountsToElectricalAngleInRadians(int rotorAngleI
 
 void MotorControl::SetControllerParameters()
 {
-	rotorEncoder.SetDirectionInverted(systemData.configurationData.inverseEncoder != 0U);
 	rotorEncoder.SetRotorEncoderOffset(systemData.configurationData.motor.motorEncoderOffset);
 
 	dController.SetParameters(systemData.configurationData.dqController.kp / 1000.0,
@@ -616,6 +631,8 @@ void MotorControl::SetControllerParameters()
 			systemData.configurationData.positionController.kd / 1000.0,
 			systemData.configurationData.positionController.maxIWindUp / 1000.0,
 			systemData.configurationData.positionController.saturation / 1000.0);
+
+	impedance.ApplyConfiguration();
 }
 
 static inline float clampf(float x, float lo, float hi)
@@ -659,7 +676,7 @@ void MotorControl::UpdateSVPWM(float v_alpha, float v_beta)
     float db = clampf(vb + offset, 0.0f, 1.0f);
     float dc = clampf(vc + offset, 0.0f, 1.0f);
 
-    if(armed == true)
+    if(systemData.realtimeData.driverStatus.isArmed)
     {
 		if(systemData.configurationData.inverseTorque)
 		{

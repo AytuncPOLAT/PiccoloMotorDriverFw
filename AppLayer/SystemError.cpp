@@ -4,38 +4,37 @@
 
 using namespace AppLayer;
 
-SystemError::SystemError(MotorControl& motorControlRef, UserInterface& userInterfaceRef)
-	: motorControl(motorControlRef)
+SystemError::SystemError(Common::DriverStatus& driverStatusRef, MotorControl& motorControlRef,
+						 UserInterface& userInterfaceRef)
+	: driverStatus(driverStatusRef)
+	, motorControl(motorControlRef)
 	, userInterface(userInterfaceRef)
-	, currentError(Common::ErrorType::OK)
-	, hasError(false)
 {
 }
 
 void SystemError::SetError(Common::ErrorType error)
 {
-	currentError = error;
-	hasError = true;
-
 	// In error mode, motor should be disarmed and red LED blinks at 2hz
+	taskENTER_CRITICAL();
+	driverStatus.errorCode = error;
 	motorControl.SetArmed(false);
+	taskEXIT_CRITICAL();
 	userInterface.SetUiState(UiState::Error);
 }
 
 void SystemError::ClearError()
 {
-	currentError = Common::ErrorType::OK;
-	hasError = false;
+	driverStatus.errorCode = Common::ErrorType::OK;
 	userInterface.SetUiState(UiState::Warning);
 }
 
 bool SystemError::HasError() const
 {
-	return hasError;
+	return GetError() != Common::ErrorType::OK;
 }
 
 Common::ErrorType SystemError::GetError() const
 {
-	return currentError;
+	return driverStatus.errorCode;
 }
 

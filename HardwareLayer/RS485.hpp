@@ -18,7 +18,7 @@ namespace HardwareLayer
 		void* GetInstance() override;
 
 		IUart::Callback* callbackHandle;
-		uint8_t rxBuffer[64];
+		uint8_t* const rxBuffer;
 		UART_HandleTypeDef huart4;
 		DMA_HandleTypeDef hdma_uart4_rx;
 		DMA_HandleTypeDef hdma_uart4_tx;

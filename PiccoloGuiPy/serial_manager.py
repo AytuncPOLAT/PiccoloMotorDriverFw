@@ -147,6 +147,40 @@ class SerialManager:
                 timeout_s, "Property read")
             return frame.value
 
+    def _read_realtime(self, device_address: int, prop: p.Prop) -> int:
+        return self._transact_frame(
+            p.build_frame(device_address, p.Cmd.READ_REALTIME, int(prop)),
+            lambda f: (f.command == p.Cmd.READ_REALTIME and f.message_id == device_address
+                       and f.register_address == prop),
+            RESPONSE_TIMEOUT_S, "Driver status (%s)" % prop.name).value
+
+    def _read_armed(self, device_address: int) -> bool:
+        value = self._read_realtime(device_address, p.Prop.IS_ARMED)
+        if value not in (0, 1):
+            raise SerialError("Invalid IsArmed value: %d." % value)
+        return bool(value)
+
+    def read_driver_status(self, device_address: int) -> p.DriverStatus:
+        with self._lock:
+            return p.DriverStatus(
+                bus_voltage=self._read_realtime(device_address, p.Prop.DC_BUS_VOLTAGE) / 1000.0,
+                motor_current=self._read_realtime(device_address, p.Prop.MOTOR_CURRENT) / 1000.0,
+                motor_temperature=self._read_realtime(device_address, p.Prop.MOTOR_TEMPERATURE),
+                error_code=self._read_realtime(device_address, p.Prop.ERROR_CODE),
+                is_armed=self._read_armed(device_address),
+            )
+
+    def set_armed(self, device_address: int, armed: bool):
+        with self._lock:
+            if armed:
+                # Do not arm firmware that cannot report its actual state.
+                self._read_armed(device_address)
+                self.arm(device_address)
+            else:
+                self.disarm(device_address)
+            if self._read_armed(device_address) != armed:
+                raise SerialError("Driver did not %s." % ("arm" if armed else "disarm"))
+
     def read_cogging_chunk(self, device_address: int, first_index: int, timeout_s: float = 0.5):
         if not 0 <= first_index < p.COGGING_MAP_SIZE:
             raise SerialError("Cogging map chunk index is out of range.")

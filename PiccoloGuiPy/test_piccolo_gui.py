@@ -1,8 +1,9 @@
 import json
 import struct
+import time
 import unittest
 from types import SimpleNamespace
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 import protocol as p
 from serial_manager import SerialError, SerialManager
@@ -56,6 +57,14 @@ class FakeDevicePort:
         elif frame.command == p.Cmd.READ_FROM_DEVICE:
             self.rx += p.build_value_frame(self.address, p.Cmd.READ_FROM_DEVICE, frame.register_address,
                                            self.registers.get(frame.register_address, 0))
+        elif frame.command == p.Cmd.READ_REALTIME:
+            self.rx += p.build_value_frame(self.address, p.Cmd.READ_REALTIME, frame.register_address,
+                                           self.registers[frame.register_address])
+        elif frame.command == p.Cmd.DRIVER_ARM and not self.registers[p.Prop.ERROR_CODE]:
+            self.registers[p.Prop.IS_ARMED] = 1
+        elif frame.command == p.Cmd.DRIVER_DISARM:
+            self.registers[p.Prop.IS_ARMED] = 0
+            self.registers[p.Prop.ERROR_CODE] = 0
         elif frame.command == p.Cmd.WRITE_TO_DEVICE:
             self.registers[frame.register_address] = frame.value
         return len(data)
@@ -91,10 +100,12 @@ class ProtocolTests(unittest.TestCase):
         items = p.build_config_items()
         props = [i.prop for i in items]
         self.assertEqual(props[:27], list(p.Prop)[:27])
-        self.assertEqual(props[27:30], [p.Prop.INVERSE_TORQUE, p.Prop.INVERSE_ENCODER,
-                                        p.Prop.ANTI_COGGING_TORQUE_PERCENTAGE])
-        self.assertEqual(props[30:], [p.Prop(v) for v in range(p.Prop.GATE_HS_SOURCE,
-                                                               p.Prop.GATE_CONFIG_STATUS + 1)])
+        self.assertEqual(props[27:29], [p.Prop.INVERSE_TORQUE, p.Prop.ANTI_COGGING_TORQUE_PERCENTAGE])
+        self.assertNotIn(41, props)
+        self.assertEqual(props[29:36], [p.Prop(v) for v in range(p.Prop.GATE_HS_SOURCE,
+                                                                  p.Prop.GATE_CONFIG_STATUS + 1)])
+        self.assertEqual(props[36:], [p.Prop(v) for v in range(p.Prop.IMPEDANCE_KP,
+                                                                p.Prop.IMPEDANCE_WATCHDOG_MS + 1)])
         by_prop = {i.prop: i for i in items}
         self.assertEqual(by_prop[p.Prop.CURRENT_AMPLIFIER_GAIN].category, p.Category.GATE_DRIVER)
         self.assertEqual(by_prop[p.Prop.INVERSE_TORQUE].category, p.Category.MOTOR_PARAMETERS)
@@ -145,6 +156,31 @@ class SerialManagerTests(unittest.TestCase):
         self.assertEqual(arm.command, p.Cmd.DRIVER_ARM)
         self.assertEqual((speed.command, speed.value), (p.Cmd.MOTION_SPEED_COMMAND, -500))
 
+    def test_driver_status_reads_measurements_and_arm_state(self):
+        manager, device = self.make(address=2)
+        device.registers.update({p.Prop.DC_BUS_VOLTAGE: 24120, p.Prop.MOTOR_CURRENT: -1234,
+                                 p.Prop.MOTOR_TEMPERATURE: 25})
+        manager.set_armed(2, True)
+        self.assertEqual(manager.read_driver_status(2), p.DriverStatus(24.12, -1.234, 25, 0, True))
+        manager.set_armed(2, False)
+        self.assertFalse(manager.read_driver_status(2).is_armed)
+
+    def test_arm_rejected_by_firmware_is_reported(self):
+        manager, device = self.make()
+        device.registers[p.Prop.ERROR_CODE] = 3
+        with self.assertRaisesRegex(SerialError, "Driver did not arm"):
+            manager.set_armed(1, True)
+        status = manager.read_driver_status(1)
+        self.assertFalse(status.is_armed)
+        self.assertEqual(status.error_code, 3)
+
+    def test_arm_is_not_sent_without_status_support(self):
+        manager, device = self.make()
+        device.silent = True
+        with self.assertRaises(SerialError):
+            manager.set_armed(1, True)
+        self.assertEqual([p.parse_frame(raw).command for raw in device.written], [p.Cmd.READ_REALTIME])
+
     def test_cogging_chunk_download(self):
         manager, _device = self.make()
         self.assertEqual(manager.read_cogging_chunk(1, 4032), list(range(4032, 4096)))
@@ -189,6 +225,7 @@ class ArmControlTests(unittest.TestCase):
                                    device_address=lambda: 1, log=Mock(), logging_enabled=True,
                                    telemetry=TelemetryBuffer())
         self.panel = TelemetryPanel(self.root, self.ctx)
+        self.panel.set_driver_status(p.DriverStatus(24.12, -1.23, 25, 0, False))
         self.panel.pack_panel(fill="x")
         self.root.update()
 
@@ -206,7 +243,7 @@ class ArmControlTests(unittest.TestCase):
         job, done, _failed = self.ctx.worker.submit.call_args.args
         self.assertFalse(self.panel.armed)
         job()
-        self.ctx.serial.arm.assert_called_once_with(1)
+        self.ctx.serial.set_armed.assert_called_once_with(1, True)
         done(None)
         self.assertTrue(self.panel.armed)
         self.assertEqual(control.itemcget(self.panel._arm_text, "text"), "Disarm")
@@ -214,7 +251,7 @@ class ArmControlTests(unittest.TestCase):
         self.panel._activate_arm(None)
         job, done, _failed = self.ctx.worker.submit.call_args.args
         job()
-        self.ctx.serial.disarm.assert_called_once_with(1)
+        self.ctx.serial.set_armed.assert_called_with(1, False)
         done(None)
         self.assertFalse(self.panel.armed)
 
@@ -222,9 +259,212 @@ class ArmControlTests(unittest.TestCase):
         self.panel._activate_arm(None)
         _job, _done, failed = self.ctx.worker.submit.call_args.args
         failed(SerialError("Write failed"))
-        self.assertFalse(self.panel.armed)
-        self.assertEqual(self.panel.header_arm.itemcget(self.panel._arm_text, "text"), "Arm")
+        self.assertIsNone(self.panel.armed)
+        self.assertEqual(self.panel.header_arm.itemcget(self.panel._arm_text, "text"), "Disarm")
         self.ctx.log.assert_called_once_with("Arm/Disarm failed: Write failed")
+
+    def test_status_updates_arm_indicator_after_firmware_fault(self):
+        self.panel.set_driver_status(p.DriverStatus(24.12, -1.23, 25, 0, True))
+        self.panel.set_driver_status(p.DriverStatus(18.0, 0, 25, 3, False))
+        self.assertFalse(self.panel.armed)
+        self.assertIn("Error Code: 3   Driver: Disarmed", self.panel.values_label.cget("text"))
+        self.assertIn("25 \u00b0C (placeholder)", self.panel.values_label.cget("text"))
+
+
+class TorqueCalibrationPanelTests(unittest.TestCase):
+    def setUp(self):
+        import tkinter as tk
+        from panels import TorqueCalibrationPanel
+
+        self.root = tk.Tk()
+        self.addCleanup(self.root.destroy)
+        serial = Mock(is_connected=False)
+        serial.list_ports.return_value = []
+        self.ctx = SimpleNamespace(torque_sensor_serial=serial, serial=Mock(is_connected=False),
+                                   worker=Mock(), log=Mock(), device_address=lambda: 1)
+        self.panel = TorqueCalibrationPanel(self.root, self.ctx)
+
+    def test_plot_enable_is_unchecked_by_default_and_gates_calibration_capture(self):
+        self.assertFalse(self.panel.plot_enabled_var.get())
+        self.panel.on_motor_torque(25)
+        self.assertEqual(list(self.panel._motor_raw), [])
+
+        self.panel.plot_enabled_var.set(True)
+        self.panel._on_plot_enabled_changed()
+        self.panel.on_motor_torque(25)
+        self.assertEqual(list(self.panel._motor_raw), [25.0])
+
+    def test_sensor_reading_remains_live_while_plot_is_disabled(self):
+        self.panel._on_sensor_lines(["1,2,500"])
+        self.assertEqual(self.panel.grams_label.cget("text"), "500.00 g")
+        self.assertEqual(self.panel.torque_label.cget("text"), "0.490 N·m")
+        self.assertEqual(list(self.panel._external_grams), [])
+
+    def test_unchecking_stops_calibration_capture_without_affecting_other_polling(self):
+        self.panel.plot_enabled_var.set(True)
+        self.panel._on_plot_enabled_changed()
+        self.panel.on_motor_torque(25)
+        self.panel.plot_enabled_var.set(False)
+        self.panel._on_plot_enabled_changed()
+        self.panel.on_motor_torque(30)
+        self.assertEqual(list(self.panel._motor_raw), [25.0])
+
+
+class AutoRefreshTorqueReadTests(unittest.TestCase):
+    def _run_fast_job(self):
+        from piccolo_gui import PiccoloApp
+
+        serial = Mock()
+        worker = Mock()
+        app = SimpleNamespace(
+            device_address=lambda: 1,
+            serial=serial,
+            _fast_busy=False,
+            _last_fast=0.0,
+            telemetry_panel=SimpleNamespace(refresh_interval=0.1),
+            worker=worker,
+            _on_fast=Mock(),
+            _on_fast_error=Mock(),
+        )
+        PiccoloApp._auto_refresh(app, now=1.0)
+        job = worker.submit.call_args.args[0]
+        job()
+        return serial
+
+    def test_auto_refresh_requests_torque_independent_of_calibration_checkbox(self):
+        serial = self._run_fast_job()
+        props = [call.args[1] for call in serial.read_property.call_args_list]
+        self.assertEqual(props, [p.Prop.MULTI_TURN_ENCODER, p.Prop.MOTION_SPEED, p.Prop.MOTION_TORQUE])
+
+    def test_telemetry_torque_value_comes_from_stream_not_property_request(self):
+        from piccolo_gui import PiccoloApp
+        from telemetry import TelemetryBuffer
+
+        app = SimpleNamespace(_poll_busy=True, log=Mock(), _elapsed=lambda: 1.0,
+                              telemetry=TelemetryBuffer(), _last_torque=0.0)
+        PiccoloApp._on_lines(app, ["1,2,345,4,5,6,7"])
+        self.assertEqual(app._last_torque, 345.0)
+        self.assertEqual(app.telemetry.last("torque"), 345.0)
+
+    def test_driver_torque_refresh_is_forwarded_to_calibration_independent_of_checkbox(self):
+        from piccolo_gui import PiccoloApp
+
+        calibration = SimpleNamespace(on_motor_torque=Mock())
+        app = SimpleNamespace(
+            _fast_busy=True,
+            _last_encoder=0.0,
+            _last_speed=0.0,
+            _last_torque=0.0,
+            torque_calibration=calibration,
+            _push_with_last=Mock(),
+            log=Mock(),
+        )
+        PiccoloApp._on_fast(app, ({p.Prop.MOTION_TORQUE: 123}, None))
+        calibration.on_motor_torque.assert_called_once_with(123.0)
+
+
+class FakeGamepad:
+    available = True
+
+    def __init__(self):
+        self.state = None
+
+    def poll(self):
+        return self.state
+
+
+class GamepadTests(unittest.TestCase):
+    def test_axis_normalization_applies_deadzone_and_full_scale(self):
+        from gamepad import normalize_axis
+        self.assertEqual(normalize_axis(1000), 0.0)
+        self.assertEqual(normalize_axis(32767), 1.0)
+        self.assertEqual(normalize_axis(-32768), -1.0)
+        self.assertAlmostEqual(normalize_axis(16384), -normalize_axis(-16384), places=3)
+
+    def test_left_stick_maps_to_joint_position_and_feedforward(self):
+        from panels import impedance_setpoint
+        # Full right on a 16:1 joint with 0.5 rad range.
+        target, torque = impedance_setpoint(1.0, -0.5, 1000, 0.5, 2.0, 16.0)
+        self.assertEqual(target, 1000 + round(0.5 * 16384 * 16 / (2 * 3.141592653589793)))
+        self.assertEqual(torque, -1000)
+
+
+class ImpedancePanelTests(unittest.TestCase):
+    def setUp(self):
+        import tkinter as tk
+        from gamepad import GamepadState
+        from panels import ImpedancePanel, ImpedanceStreamer
+
+        self.GamepadState = GamepadState
+        self.root = tk.Tk()
+        self.addCleanup(self.root.destroy)
+        self.serial = Mock(is_connected=True)
+        self.serial.read_property.return_value = 5000
+        self.worker = Mock()
+        self.ctx = SimpleNamespace(serial=self.serial, worker=self.worker, device_address=lambda: 1, log=Mock())
+        self.pad = FakeGamepad()
+        self.streamer = ImpedanceStreamer(self.serial, threaded=False)
+        self.panel = ImpedancePanel(self.root, self.ctx, gamepad=self.pad, streamer=self.streamer)
+
+    def _run_last_job(self):
+        job, done, _failed = self.worker.submit.call_args.args
+        done(job())
+
+    def _start(self):
+        self.pad.state = self.GamepadState(buttons=frozenset({"A"}))
+        self.panel.tick(1.0)
+        self._run_last_job()
+        self.pad.state = None
+
+    def test_gamepad_start_stream_and_stop(self):
+        self._start()
+        self.assertTrue(self.panel.streaming)
+        self.assertTrue(self.streamer.running)
+        self.assertEqual(self.panel.home, 5000)
+        self.serial.write_property.assert_any_call(1, p.Prop.DEV_CONTROL_MODE, int(p.ControllerType.IMPEDANCE))
+        self.serial.set_armed.assert_called_once_with(1, True)
+
+        self.pad.state = self.GamepadState(lx=1.0, ly=0.5)
+        self.panel.tick(1.1)
+        self.streamer.cycle()
+        expected_target, expected_torque = (
+            5000 + round(0.5 * 16384 * 16 / (2 * 3.141592653589793)), 250)
+        self.serial.send_command.assert_any_call(1, p.Cmd.MOTION_POS_COMMAND, expected_target)
+        self.serial.send_command.assert_any_call(1, p.Cmd.MOTION_TORQUE_COMMAND, expected_torque)
+
+        self.pad.state = self.GamepadState(buttons=frozenset({"B"}))
+        self.panel.tick(1.2)
+        self._run_last_job()
+        self.assertFalse(self.panel.streaming)
+        self.assertFalse(self.streamer.running)
+        self.serial.set_armed.assert_called_with(1, False)
+
+    def test_streamer_stops_sending_when_ui_setpoint_goes_stale(self):
+        self._start()
+        self.streamer.cycle()
+        self.assertEqual(self.serial.send_command.call_count, 2)
+        with patch("panels.time.monotonic", return_value=time.monotonic() + 1.0):
+            self.streamer.cycle()
+        self.assertEqual(self.serial.send_command.call_count, 2)
+
+    def test_watchdog_disarm_read_back_stops_streaming(self):
+        self._start()
+        self.serial.read_property.return_value = 3  # IMPEDANCE_STATUS = watchdog disarmed
+        self.streamer.cycle()
+        self.panel.tick(1.1)
+        self.assertFalse(self.panel.streaming)
+        self.assertFalse(self.streamer.running)
+
+    def test_right_stick_ramps_stiffness_and_marks_gains_for_upload(self):
+        self.panel.vars["kp"].set(5.0)
+        self.pad.state = self.GamepadState(ry=1.0)
+        self.panel.tick(1.0)
+        self._run_last_job()
+        self.panel.tick(1.3)  # dt is clamped to 0.1 s
+        self.assertAlmostEqual(self.panel._value("kp"), 5.0 + 50.0 * 0.1 / 2.0)
+        self._run_last_job()
+        self.serial.write_property.assert_called_with(1, p.Prop.IMPEDANCE_WATCHDOG_MS, 200)
+        self.serial.write_property.assert_any_call(1, p.Prop.IMPEDANCE_KP, 7500)
 
 
 if __name__ == "__main__":
