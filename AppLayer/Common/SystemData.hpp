@@ -26,13 +26,15 @@ namespace Common
 	constexpr int16_t ADC_MID_POINT = ADC_MAX / 2U;
 	constexpr float ADC_REF_IN_MILLI_VOLTS = 3300U;
 	constexpr float MILLIVOLTS_PER_COUNT = ADC_REF_IN_MILLI_VOLTS / ADC_MAX;
+	constexpr int32_t MOTOR_TEMPERATURE_UNAVAILABLE = INT32_MIN;
 
 	enum class INTERFACE : uint8_t
 	{
 		NONE = 0,
 		USB_CDC,
 		RS485,
-		CAN
+		CAN,
+		CAN_IMPEDANCE
 	};
 
 	enum class CMD_TYPE : uint8_t
@@ -50,7 +52,11 @@ namespace Common
 	    CURR_2,
 		MOTION_POS_COMMAND,
 		MOTION_SPEED_COMMAND,
-		MOTION_TORQUE_COMMAND
+		MOTION_TORQUE_COMMAND,
+		// Feedforward torque (data, joint mNm) for the impedance controller. The node replies with
+		// one frame per IMPEDANCE_STATE_PROPERTIES entry (same command, registerAddress = property),
+		// so a host cycle needs a single round trip.
+		IMPEDANCE_COMMAND
 	};
 
 	struct __attribute__((packed)) CANBusFrame
@@ -191,6 +197,14 @@ namespace Common
 		MOTOR_TEMPERATURE,
 		ERROR_CODE,
 		IS_ARMED,
+	};
+
+	// State returned, in this order, for every IMPEDANCE_COMMAND.
+	constexpr PROPERTY IMPEDANCE_STATE_PROPERTIES[] = {
+		PROPERTY::MULTI_TURN_ENCODER,
+		PROPERTY::IMPEDANCE_JOINT_TORQUE,
+		PROPERTY::IMPEDANCE_JOINT_VELOCITY,
+		PROPERTY::IMPEDANCE_STATUS,
 	};
 
 	constexpr uint8_t COGGING_MAP_CHUNK_MARKER = 0xC7U;
@@ -335,7 +349,7 @@ namespace Common
 	{
 		int32_t busVoltage = 0; // mV
 		int32_t motorCurrent = 0; // signed d-axis current in mA
-		int32_t motorTemperature = 25; // degrees Celsius, placeholder until a sensor is fitted
+		int32_t motorTemperature = MOTOR_TEMPERATURE_UNAVAILABLE; // degrees Celsius when valid
 		ErrorType errorCode = ErrorType::OK;
 		bool isArmed = false;
 	};

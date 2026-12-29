@@ -12,6 +12,7 @@
 #include "Telemetry.hpp"
 #include "SystemError.hpp"
 #include "PowerSupply.hpp"
+#include "TemperatureMonitor.hpp"
 
 class App
 {
@@ -22,6 +23,7 @@ public:
 	UserInterface userInterface;
 	AppLayer::Communication communication;
 	AppLayer::AnalogProcessor analogProcessor;
+	AppLayer::TemperatureMonitor temperatureMonitor;
 	AppLayer::MotorControl motorControl;
 	AppLayer::SystemError systemError;
 	AppLayer::PowerSupply powerSupply;

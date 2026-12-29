@@ -20,6 +20,7 @@ endif()
 
 # Set the project name
 set(CMAKE_PROJECT_NAME PiccoloMotorDriver)
+option(BRIDGE_ONLY "Build the USB-CAN bridge without motor functions (PiccoloZero only)" OFF)
 
 # Select the PCB-specific firmware profile.
 set(BOARD "Piccolo2" CACHE STRING "PCB profile: Piccolo2 or PiccoloZero")
@@ -32,6 +33,9 @@ elseif(BOARD STREQUAL "PiccoloZero")
     set(BOARD_GATE_DRIVER "DRV8316R")
 else()
     message(FATAL_ERROR "Unsupported BOARD '${BOARD}'. Select Piccolo2 or PiccoloZero.")
+endif()
+if(BRIDGE_ONLY AND NOT BOARD STREQUAL "PiccoloZero")
+    message(FATAL_ERROR "BRIDGE_ONLY requires BOARD=PiccoloZero")
 endif()
 
 # Enable compile command to ease indexing with e.g. clangd
@@ -56,6 +60,10 @@ target_link_directories(${CMAKE_PROJECT_NAME} PRIVATE
 )
 
 # Add sources to executable
+if(BRIDGE_ONLY)
+target_sources(${CMAKE_PROJECT_NAME} PRIVATE Bridge/main.cpp Bridge/UsbCanBridge.cpp)
+set_target_properties(${CMAKE_PROJECT_NAME} PROPERTIES OUTPUT_NAME PiccoloUsbCanBridge)
+else()
 target_sources(${CMAKE_PROJECT_NAME} PRIVATE
     # Add user sources here
     AppLayer/AnalogProcessor.cpp
@@ -63,6 +71,7 @@ target_sources(${CMAKE_PROJECT_NAME} PRIVATE
     AppLayer/Communication.cpp
     AppLayer/DebugPrint.cpp
     AppLayer/ImpedanceControl.cpp
+    AppLayer/impedanceControlCommunication.cpp
     AppLayer/MotorControl.cpp
     AppLayer/PidControl.cpp
     AppLayer/PowerSupply.cpp
@@ -72,8 +81,8 @@ target_sources(${CMAKE_PROJECT_NAME} PRIVATE
     AppLayer/SystemDataController.cpp
     AppLayer/SystemError.cpp
     AppLayer/Telemetry.cpp
+    AppLayer/TemperatureMonitor.cpp
     AppLayer/UserInterface.cpp
-    AppLayer/Common/Crc16.cpp
     AppLayer/Common/SystemData.cpp
     HardwareLayer/AdcDriver.cpp
     HardwareLayer/AS5047_Driver.cpp
@@ -83,9 +92,14 @@ target_sources(${CMAKE_PROJECT_NAME} PRIVATE
     HardwareLayer/MotorPwm.cpp
     HardwareLayer/QuadraticEncoderDriver.cpp
     HardwareLayer/RS485.cpp
+    Core/Src/freertos.c
+)
+endif()
+target_sources(${CMAKE_PROJECT_NAME} PRIVATE
+    AppLayer/Common/Crc16.cpp
     HardwareLayer/FdcanDriver.cpp
     HardwareLayer/UsbVirtualCom.cpp
-    Core/Src/freertos.c
+    HardwareLayer/SystemClock.cpp
     Core/Src/stm32h7xx_hal_timebase_tim.c
 )
 
@@ -100,9 +114,9 @@ target_include_directories(${CMAKE_PROJECT_NAME} PRIVATE
 
 message("PCB profile: " ${BOARD})
 message("Gate driver: " ${BOARD_GATE_DRIVER})
-target_sources(${CMAKE_PROJECT_NAME} PRIVATE
-    HardwareLayer/${BOARD_GATE_DRIVER}_SpiDriver.cpp
-)
+if(NOT BRIDGE_ONLY)
+    target_sources(${CMAKE_PROJECT_NAME} PRIVATE HardwareLayer/${BOARD_GATE_DRIVER}_SpiDriver.cpp)
+endif()
 
 # Add project symbols (macros)
 target_compile_definitions(${CMAKE_PROJECT_NAME} PRIVATE
@@ -123,7 +137,7 @@ target_link_libraries(${CMAKE_PROJECT_NAME}
 add_custom_command(TARGET ${CMAKE_PROJECT_NAME} POST_BUILD
     COMMAND ${CMAKE_OBJCOPY} -O ihex
         $<TARGET_FILE:${CMAKE_PROJECT_NAME}>
-        ${CMAKE_CURRENT_BINARY_DIR}/${CMAKE_PROJECT_NAME}.hex
+        $<TARGET_FILE_DIR:${CMAKE_PROJECT_NAME}>/$<TARGET_FILE_BASE_NAME:${CMAKE_PROJECT_NAME}>.hex
     COMMENT "Generating Intel HEX image"
     VERBATIM
 )

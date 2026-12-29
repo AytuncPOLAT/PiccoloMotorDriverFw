@@ -36,6 +36,7 @@ namespace
 	constexpr uint32_t PENDING_POSITION = 1U << 0;
 	constexpr uint32_t PENDING_VELOCITY = 1U << 1;
 	constexpr uint32_t PENDING_TORQUE = 1U << 2;
+	constexpr uint32_t PENDING_GAINS = 1U << 3;
 
 	constexpr Common::ImpedanceConfiguration DEFAULT_CONFIG = {
 		Common::IMPEDANCE_CONFIG_MAGIC,
@@ -97,6 +98,11 @@ bool ImpedanceController::IsImpedanceMode(uint32_t controlMode)
 	return controlMode == static_cast<uint32_t>(Common::CONTROLLER_TYPE::IMPEDANCE);
 }
 
+uint32_t ImpedanceController::CountsPerOutputTurn()
+{
+	return Common::ENCODER_COUNTS_PER_REV * GEARBOX_REDUCTION_RATIO;
+}
+
 void ImpedanceController::EnsureValidConfiguration()
 {
 	// Covers blank or older flash images where this block was padding.
@@ -152,6 +158,15 @@ float ImpedanceController::Update(int32_t multiturnCounts, bool active, bool& re
 
 	if (!active)
 	{
+		if (wasActive)
+		{
+			kp = static_cast<float>(systemData.configurationData.impedance.kp) * 1e-3f;
+			kd = static_cast<float>(systemData.configurationData.impedance.kd) * 1e-6f;
+		}
+		taskENTER_CRITICAL();
+		pendingFlags = 0U;
+		lastCommandSequence = commandSequence;
+		taskEXIT_CRITICAL();
 		wasActive = false;
 		jointTorqueMilliNm = 0;
 		if (status != Status::WATCHDOG_DISARMED)
@@ -165,8 +180,12 @@ float ImpedanceController::Update(int32_t multiturnCounts, bool active, bool& re
 	{
 		// Bumpless start: hold the current position with no feedforward.
 		taskENTER_CRITICAL();
-		pendingFlags = 0U;
-		lastCommandSequence = commandSequence;
+		// A complete compact command received after arming must survive the first active cycle.
+		if ((pendingFlags & PENDING_GAINS) == 0U)
+		{
+			pendingFlags = 0U;
+			lastCommandSequence = commandSequence;
+		}
 		taskEXIT_CRITICAL();
 
 		targetCounts = multiturnCounts;
@@ -185,6 +204,8 @@ float ImpedanceController::Update(int32_t multiturnCounts, bool active, bool& re
 		const int32_t position = pendingTargetCounts;
 		const int32_t velocityCmd = pendingVelocity;
 		const int32_t torqueCmd = pendingTorque;
+		const int32_t kpCmd = pendingKp;
+		const int32_t kdCmd = pendingKd;
 		pendingFlags = 0U;
 		lastCommandSequence = commandSequence;
 		taskEXIT_CRITICAL();
@@ -207,6 +228,11 @@ float ImpedanceController::Update(int32_t multiturnCounts, bool active, bool& re
 		if (flags & PENDING_TORQUE)
 		{
 			feedforwardTorque = static_cast<float>(torqueCmd) * 1e-3f;
+		}
+		if (flags & PENDING_GAINS)
+		{
+			kp = static_cast<float>(kpCmd) * 1e-3f;
+			kd = static_cast<float>(kdCmd) * 1e-6f;
 		}
 
 		cyclesSinceCommand = 0U;
@@ -262,6 +288,36 @@ void ImpedanceController::OnMotionCommand(Common::CMD_TYPE command, int32_t valu
 	}
 	commandSequence = commandSequence + 1U;
 	taskEXIT_CRITICAL();
+}
+
+void ImpedanceController::OnImpedanceCommand(const ImpedanceControlCommunication::Command& command)
+{
+	taskENTER_CRITICAL();
+	if (systemData.realtimeData.driverStatus.isArmed &&
+		IsImpedanceMode(systemData.configurationData.controlMode))
+	{
+		pendingTargetCounts = command.positionCounts;
+		pendingVelocity = command.velocityMradPerSec;
+		pendingTorque = command.torqueMilliNm;
+		pendingKp = command.kpMilliNmPerRad;
+		pendingKd = command.kdMicroNmSecondsPerRad;
+		systemData.realtimeData.position = command.positionCounts;
+		systemData.realtimeData.speed = command.velocityMradPerSec;
+		systemData.realtimeData.torque = command.torqueMilliNm;
+		pendingFlags = PENDING_POSITION | PENDING_VELOCITY | PENDING_TORQUE | PENDING_GAINS;
+		commandSequence = commandSequence + 1U;
+	}
+	taskEXIT_CRITICAL();
+}
+
+ImpedanceControlCommunication::Feedback ImpedanceController::GetCommunicationFeedback() const
+{
+	taskENTER_CRITICAL();
+	const ImpedanceControlCommunication::Feedback feedback = {
+		systemData.realtimeData.multiTurnEncoder, jointVelocityMradPerSec, jointTorqueMilliNm
+	};
+	taskEXIT_CRITICAL();
+	return feedback;
 }
 
 bool ImpedanceController::WriteProperty(Common::PROPERTY property, uint32_t value)

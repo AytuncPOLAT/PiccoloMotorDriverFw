@@ -187,9 +187,11 @@ class PiccoloApp:
                 self._last_line_poll = now
                 self._poll_busy = True
                 self.worker.submit(self.serial.poll_lines, self._on_lines, self._on_poll_error)
-            self._poll_driver_status(now, address)
-            if self.telemetry_panel.auto_refresh:
-                self._auto_refresh(now)
+            # The impedance stream already returns joint state every cycle; extra requests only delay it.
+            if not self.jog.impedance.streaming:
+                self._poll_driver_status(now, address)
+                if self.telemetry_panel.auto_refresh:
+                    self._auto_refresh(now)
 
         if now - self._last_ui_refresh >= UI_REFRESH_INTERVAL_S:
             self._last_ui_refresh = now
@@ -266,8 +268,10 @@ class PiccoloApp:
         if not self.serial.is_connected or address != self.device_address():
             return
         self.telemetry_panel.set_driver_status(status)
+        temperature = status.motor_temperature
         self._push_with_last(bus_voltage=status.bus_voltage, current=status.motor_current,
-                             motor_temp=status.motor_temperature)
+                             motor_temp=float("nan") if temperature == p.MOTOR_TEMPERATURE_UNAVAILABLE
+                             else temperature)
 
     def _on_slow_error(self, address, exc):
         self._slow_busy = False

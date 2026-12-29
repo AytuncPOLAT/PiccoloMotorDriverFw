@@ -5,12 +5,14 @@
 #include "IUart.hpp"
 #include "Crc16.hpp"
 #include "SystemData.hpp"
+#include "impedanceControlCommunication.hpp"
 #include "UserInterface.hpp"
 #include "FdcanDriver.hpp"
 #include "cmsis_os2.h"
 
 namespace AppLayer
 {
+	class SystemError;
 	struct __attribute__((packed)) Payload
 	{
 		uint8_t payload[8];
@@ -50,6 +52,11 @@ namespace AppLayer
 								uint16_t sampleCount);
 
 	    void Init();
+		void SetSystemError(SystemError& error);
+		void ProcessCanErrors();
+		void ReportCanReceiveError();
+		void RespondImpedance(const ImpedanceControlCommunication::Feedback& feedback,
+							  uint32_t countsPerOutputTurn);
 		void Respond(Common::CommPacket packet);
 		void SendPingResponse(Common::CommPacket packet);
 
@@ -60,6 +67,7 @@ namespace AppLayer
 		Common::IUart &rs485;
 
 		HardwareLayer::FdCanDriver &canBus;
+		SystemError* systemError = nullptr;
 
 		struct CanCallbackAdapter : public Common::ICallback::GenericCallback
 		{

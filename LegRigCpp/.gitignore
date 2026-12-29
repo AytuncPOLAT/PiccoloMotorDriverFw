@@ -1,0 +1,4 @@
+/build/
+/leg_config.json
+/imgui.ini
+*.ppm

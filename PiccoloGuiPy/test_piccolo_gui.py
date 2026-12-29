@@ -1,4 +1,5 @@
 import json
+import os
 import struct
 import time
 import unittest
@@ -45,9 +46,13 @@ class FakeDevicePort:
 
     def write(self, data):
         self.written.append(bytes(data))
-        frame = p.parse_frame(bytes(data))
+        for offset in range(0, len(data), p.SERIAL_FRAME_SIZE):
+            self._handle(p.parse_frame(bytes(data[offset:offset + p.SERIAL_FRAME_SIZE])))
+        return len(data)
+
+    def _handle(self, frame):
         if frame is None or frame.message_id != self.address or self.silent:
-            return len(data)
+            return
         if frame.command == p.Cmd.PING:
             self.rx += p.build_frame(self.address, p.Cmd.PING_RESPONSE)
         elif frame.command == p.Cmd.READ_FROM_DEVICE and frame.register_address == p.Prop.COGGING_MAP_CHUNK:
@@ -67,10 +72,119 @@ class FakeDevicePort:
             self.registers[p.Prop.ERROR_CODE] = 0
         elif frame.command == p.Cmd.WRITE_TO_DEVICE:
             self.registers[frame.register_address] = frame.value
+        elif frame.command == p.Cmd.MOTION_POS_COMMAND:
+            self.position_target = frame.value
+        elif frame.command == p.Cmd.IMPEDANCE_COMMAND:
+            self.registers[p.Prop.MOTION_TORQUE] = frame.value
+            for prop in p.IMPEDANCE_STATE_PROPS:
+                self.rx += p.build_value_frame(self.address, p.Cmd.IMPEDANCE_COMMAND, prop, self.registers[prop])
+
+
+
+class FakeRawBridgePort(FakeDevicePort):
+    """Raw bridge simulator; all motor-specific translation is deliberately on the host."""
+
+    def __init__(self, address=2):
+        super().__init__(address)
+        self.can_sent = []
+        self.channel_open = True  # Simulate reconnecting to a bridge left running by another host.
+        self.raw_writes = []
+
+    def inject_can(self, identifier, data=b"", flags=0, length=None):
+        self.rx += p.build_raw_packet(0x21, 0, p.build_can_payload(identifier, data, flags, length))
+
+    def write(self, data):
+        self.written.append(bytes(data))
+        discovery = p.find_bridge_frame(data, lambda f: f.kind == 0)
+        if discovery is not None:
+            self.rx += p.build_bridge_frame(0, discovery.node, discovery.sequence, b"\x02\x00\x40\x08\x1f")
+            return len(data)
+        packets = p.pop_raw_packets(bytearray(data))
+        for request in packets:
+            self.raw_writes.append(request)
+            if request.kind == 0:
+                self.rx += p.build_raw_packet(0, request.sequence, bytes.fromhex("020040081f005000") +
+                                              struct.pack("<II", 1000000, 10000000))
+            elif request.kind == 0x10 and self.channel_open:
+                self.rx += p.build_raw_packet(p.BRIDGE_ERROR, request.sequence, b"\x04")
+            elif request.kind == 0x20:
+                frame = p.decode_can_payload(request.data)
+                self.can_sent.append(frame)
+                if frame.identifier == 0x100 + self.address:
+                    self.inject_can(0x200 + self.address, bytes.fromhex("024000555aaa"))
+                elif frame.identifier == self.address and frame.flags == 0 and frame.length == 8:
+                    self.assert_source = frame.data[0]
+                    self.assert_flags = frame.data[3]
+                    saved_rx = self.rx
+                    self.rx = bytearray()
+                    self._handle(p.SerialFrame(self.address, frame.data[1], frame.data[2], frame.data[4:]))
+                    replies = self.rx
+                    self.rx = saved_rx
+                    for offset in range(0, len(replies), p.SERIAL_FRAME_SIZE):
+                        reply = p.parse_frame(bytes(replies[offset:offset + p.SERIAL_FRAME_SIZE]))
+                        payload = bytes([self.address, reply.register_address, reply.command, 2]) + reply.data
+                        self.inject_can(p.BRIDGE_NODE_ID, payload)
+                self.rx += p.build_raw_packet(0x22, request.sequence)
+            else:
+                if request.kind == 0x12:
+                    self.channel_open = True
+                elif request.kind == 0x13:
+                    self.channel_open = False
+                self.rx += p.build_raw_packet(request.kind, request.sequence)
         return len(data)
 
 
 class ProtocolTests(unittest.TestCase):
+    def test_raw_packet_stream_recovers_corruption_and_preserves_partial_fd(self):
+        payload = p.build_can_payload(0x1ABCDEF, bytes(range(64)), 13)
+        frame = p.build_raw_packet(0x21, 0, payload)
+        bad = frame[:-1] + bytes([frame[-1] ^ 0xFF])
+        buffer = bytearray(b"noise\xc9\x5b\x02\x00\x00\x00\xff\xff" + bad + frame[:20])
+        self.assertEqual(p.pop_raw_packets(buffer), [])
+        self.assertEqual(buffer, frame[:20])
+        buffer += frame[20:] + p.build_raw_packet(0x22, 42)
+        packets = p.pop_raw_packets(buffer)
+        self.assertEqual([packet.kind for packet in packets], [0x21, 0x22])
+        decoded = p.decode_can_payload(packets[0].data)
+        self.assertEqual((decoded.identifier, decoded.flags, decoded.length, decoded.data),
+                         (0x1ABCDEF, 13, 64, bytes(range(64))))
+        self.assertEqual(buffer, b"")
+
+    def test_raw_can_validates_lengths_ids_and_remote_frames(self):
+        remote = p.decode_can_payload(p.build_can_payload(0x7FF, flags=2, length=8))
+        self.assertEqual((remote.length, remote.data), (8, b""))
+        for identifier, data, flags, length in ((0x800, b"", 0, None), (0x20000000, b"", 1, None),
+                                               (1, bytes(9), 4, None), (1, b"", 8, None),
+                                               (1, b"", 6, 8), (1, bytes(12), 0, None),
+                                               (1, b"x", 2, 1)):
+            with self.subTest(identifier=identifier, flags=flags, length=length), self.assertRaises(ValueError):
+                p.build_can_payload(identifier, data, flags, length)
+
+    def test_compact_layout_matches_firmware_vector_and_centered_position(self):
+        data = p.build_compact_command(-65536, -15.0, 333.333, 1.666667, 6.0, 16.0)
+        self.assertEqual(data, bytes.fromhex("4000555aaa555aaa"))
+        feedback = p.decode_compact_feedback(bytes.fromhex("024000555aaa"), 2, 16.0)
+        self.assertEqual(feedback, {p.Prop.MULTI_TURN_ENCODER: -65536,
+                                   p.Prop.IMPEDANCE_JOINT_VELOCITY: -15000,
+                                   p.Prop.IMPEDANCE_JOINT_TORQUE: 6000})
+        for raw in range(65536):
+            counts = (raw - 32768) * 4
+            data = p.build_compact_command(counts, 0, 0, 0, 0, 16)
+            self.assertEqual(int.from_bytes(data[:2], "big"), raw)
+
+    def test_compact_invalid_ranges_are_rejected_without_wrapping(self):
+        for target, kp, kd, gear in ((131072, 1, 1, 16), (-131073, 1, 1, 16),
+                                     (0, 501, 1, 16), (0, 1, 6, 16), (0, 1, 1, 0),
+                                     (0, float("nan"), 1, 16)):
+            with self.subTest(target=target, kp=kp, kd=kd, gear=gear), self.assertRaises(ValueError):
+                p.build_compact_command(target, 0, kp, kd, 0, gear)
+
+    def test_bridge_framing_rejects_bad_crc_and_ignores_stale_sequence(self):
+        good = p.build_bridge_frame(2, 2, 7, bytes.fromhex("028000800800"))
+        bad = good[:-1] + bytes([good[-1] ^ 0xFF])
+        stale = p.build_bridge_frame(2, 2, 6)
+        frame = p.find_bridge_frame(b"noise" + bad + stale + good, lambda f: f.sequence == 7)
+        self.assertEqual((frame.kind, frame.node, frame.data[:6]), (2, 2, bytes.fromhex("028000800800")))
     def test_crc_matches_firmware_table(self):
         # Spot-check entries of crc16Table in AppLayer/Common/Crc16.hpp, plus the CRC-16/XMODEM check value.
         self.assertEqual(p._CRC_TABLE[1], 0x1021)
@@ -126,7 +240,153 @@ class ProtocolTests(unittest.TestCase):
         self.assertIsNone(p.parse_telemetry_csv("a,2,3,4,5,6,7"))
 
 
+@unittest.skipUnless(os.environ.get("PICCOLO_BRIDGE_TEST_PORT"), "Opt-in isolated bridge hardware test")
+class RawBridgeHardwareTests(unittest.TestCase):
+    def test_internal_loopback_formats_and_filters(self):
+        manager = SerialManager()
+        manager.connect(os.environ["PICCOLO_BRIDGE_TEST_PORT"], 115200)
+        self.addCleanup(manager.disconnect)
+        manager.use_raw_can()
+        self.addCleanup(manager.close_can)
+
+        def exchange(identifier, data, flags, length=None):
+            manager.send_can(identifier, data, flags=flags, length=length)
+            frame = manager.receive_can(timeout_s=0.2)
+            self.assertEqual((frame.identifier, frame.flags & 15, frame.length, frame.data),
+                             (identifier, flags, len(data) if length is None else length, data))
+
+        for fd, data_rate in ((False, 2000000), (True, 2000000), (True, 5000000)):
+            manager.configure_can(1000000, data_rate, fd=fd, loopback=True)
+            manager.open_can()
+            self.assertEqual(manager.can_status()[:4], bytes([2, 0, 1, 5 if fd else 4]))
+            for extended, identifier in ((0, 0x321), (1, 0x1ABCDEF)):
+                for length in p.CAN_LENGTHS if fd else range(9):
+                    with self.subTest(fd=fd, rate=data_rate, extended=extended, length=length):
+                        exchange(identifier, bytes(range(length)), extended | (12 if fd else 0))
+                if not fd:
+                    for length in (0, 8):
+                        exchange(identifier, b"", extended | 2, length)
+            manager.close_can()
+
+        for extended, identifier, mask in ((False, 0x321, 0x7FF), (True, 0x1ABCDE0, 0x1FFFFFF0)):
+            manager.configure_can(1000000, 2000000, fd=True, loopback=True)
+            manager.set_can_filter(0, 0, 0, extended=not extended, enabled=False)
+            manager.set_can_filter(0, identifier, mask, extended=extended)
+            manager.open_can()
+            manager.send_can(identifier ^ 0x100, b"filtered", flags=int(extended))
+            with self.assertRaisesRegex(SerialError, "CAN response timeout"):
+                manager.receive_can(timeout_s=0.03)
+            exchange(identifier | (15 if extended else 0), b"accepted", int(extended))
+            self.assertEqual(manager.can_status()[1], 0, "A filtered/missing reply must not fault the bridge")
+            manager.close_can()
+
+
 class SerialManagerTests(unittest.TestCase):
+    def make_raw(self):
+        device = FakeRawBridgePort()
+        manager = SerialManager(port_factory=lambda _port, _baud: device)
+        manager.connect("FAKE", 115200, detect_bridge=True)
+        return manager, device
+
+    def test_raw_bridge_reconnect_and_legacy_motor_operations(self):
+        manager, device = self.make_raw()
+        self.assertEqual([packet.kind for packet in device.raw_writes[:3]], [0, 0x13, 0x10])
+        self.assertEqual(len([packet for packet in device.raw_writes if packet.kind == 0x11]), 3)
+        manager.write_property(2, p.Prop.IMPEDANCE_KP, 123)
+        self.assertEqual(manager.read_property(2, p.Prop.IMPEDANCE_KP), 123)
+        self.assertEqual((device.assert_source, device.assert_flags), (254, 1))
+        manager.set_armed(2, True)
+        self.assertTrue(manager.read_driver_status(2).is_armed)
+        manager.disarm(2)
+        self.assertFalse(manager.read_driver_status(2).is_armed)
+        manager.impedance_update(2, -100, 200)
+        self.assertEqual(device.position_target, -100)
+        self.assertEqual(device.registers[p.Prop.MOTION_TORQUE], 200)
+        with self.assertRaisesRegex(SerialError, "direct motor USB"):
+            manager.read_cogging_chunk(2, 0)
+
+    def test_generic_raw_mode_does_not_open_a_motor_channel(self):
+        device = FakeRawBridgePort()
+        manager = SerialManager(port_factory=lambda _port, _baud: device)
+        manager.connect("FAKE", 115200)
+        manager.use_raw_can()
+        self.assertEqual([packet.kind for packet in device.raw_writes], [0, 0x13])
+        self.assertFalse(device.channel_open)
+        manager.configure_can(500000, 5000000, fd=True, loopback=True)
+        manager.open_can()
+        config = next(packet for packet in device.raw_writes if packet.kind == 0x10)
+        self.assertEqual(struct.unpack("<IIB", config.data), (500000, 5000000, 5))
+
+    def test_raw_bridge_compact_feedback_and_actual_status(self):
+        manager, device = self.make_raw()
+        device.registers[p.Prop.IMPEDANCE_STATUS] = 2
+        values = manager.compact_impedance_update(2, -65536, 6000, 10, 0.1, 16)
+        self.assertEqual(values[p.Prop.MULTI_TURN_ENCODER], -65536)
+        self.assertEqual(values[p.Prop.IMPEDANCE_STATUS], 2)
+        self.assertEqual(device.can_sent[0].identifier, 0x102)
+        before = len(device.can_sent)
+        manager.compact_impedance_update(2, 0, 0, 10, 0.1, 16)
+        self.assertEqual(len(device.can_sent), before + 1)
+
+    def test_raw_bridge_unsolicited_frames_survive_text_poll_and_other_transactions(self):
+        manager, device = self.make_raw()
+        device.inject_can(0x1ABCDEF, bytes(range(64)), flags=13)
+        self.assertEqual(manager.poll_lines(), [])
+        manager.read_property(2, p.Prop.DEV_ADDRESS)
+        result = manager.receive_can(timeout_s=0.01)
+        self.assertEqual((result.identifier, result.data), (0x1ABCDEF, bytes(range(64))))
+        manager.close_can()
+        manager.configure_can(500000, 5000000, fd=True)
+        manager.open_can()
+        manager.send_can(0x1FFFFFFF, bytes(range(64)), flags=13)
+        self.assertEqual(device.can_sent[-1].data, bytes(range(64)))
+        manager.send_can(0x123, flags=2, length=8)
+        self.assertEqual((device.can_sent[-1].flags, device.can_sent[-1].length), (2, 8))
+
+    def test_raw_bridge_faults_and_queue_overflow_are_explicit(self):
+        manager, device = self.make_raw()
+        device.rx += p.build_raw_packet(p.BRIDGE_ERROR, 0, b"\x0c")
+        with self.assertRaisesRegex(SerialError, "bus-off"):
+            manager.receive_can(timeout_s=0.01)
+        for _ in range(257):
+            device.inject_can(0x123, b"x")
+        with self.assertRaisesRegex(SerialError, "queue overflow"):
+            manager.receive_can(timeout_s=0.01)
+
+    def test_compact_bridge_probe_exchange_and_real_status(self):
+        manager, device = self.make(address=2)
+        original_write = device.write
+
+        def write(data):
+            request = p.find_bridge_frame(data, lambda _f: True)
+            if request is None:
+                return original_write(data)
+            device.written.append(bytes(data))
+            payload = b"\x01" if request.kind == 0 else bytes.fromhex("024000555aaa")
+            device.rx += p.build_bridge_frame(0 if request.kind == 0 else 2, request.node,
+                                              request.sequence, payload)
+            return len(data)
+
+        device.write = write
+        device.registers[p.Prop.IMPEDANCE_STATUS] = 2
+        result = manager.compact_impedance_update(2, -65536, 6000, 15, 0.4, 16)
+        self.assertEqual(result[p.Prop.MULTI_TURN_ENCODER], -65536)
+        self.assertEqual(result[p.Prop.IMPEDANCE_STATUS], 2)
+        self.assertEqual(result[p.Prop.IMPEDANCE_JOINT_TORQUE], 6000)
+        self.assertEqual([p.find_bridge_frame(raw, lambda _f: True).kind for raw in device.written[:2]], [0, 1])
+        self.assertEqual(p.parse_frame(device.written[2]).register_address, p.Prop.IMPEDANCE_STATUS)
+        before = len(device.written)
+        manager.compact_impedance_update(2, 0, 0, 10, 0.1, 16)
+        self.assertEqual(len(device.written), before + 1, "Do not repeat capability/status queries every cycle")
+
+    def test_compact_bad_range_does_not_transmit_and_bridge_fault_is_explicit(self):
+        manager, device = self.make()
+        with self.assertRaisesRegex(SerialError, "180"):
+            manager.compact_impedance_update(1, 131072, 0, 10, 0.1, 16)
+        self.assertEqual(device.written, [])
+        device.rx += p.build_bridge_frame(p.BRIDGE_ERROR, 1, 0, b"\x0c")
+        with self.assertRaisesRegex(SerialError, "bus-off"):
+            manager.check_compact_bridge()
     def make(self, **kwargs):
         device = FakeDevicePort(**kwargs)
         manager = SerialManager(port_factory=lambda _port, _baud: device)
@@ -186,6 +446,21 @@ class SerialManagerTests(unittest.TestCase):
         self.assertEqual(manager.read_cogging_chunk(1, 4032), list(range(4032, 4096)))
         with self.assertRaises(SerialError):
             manager.read_cogging_chunk(1, p.COGGING_MAP_SIZE)
+
+    def test_impedance_update_is_one_write_with_state_reply(self):
+        manager, device = self.make(address=2)
+        device.registers.update({p.Prop.MULTI_TURN_ENCODER: -70000, p.Prop.IMPEDANCE_JOINT_TORQUE: -1500,
+                                 p.Prop.IMPEDANCE_JOINT_VELOCITY: 42, p.Prop.IMPEDANCE_STATUS: 1})
+        # A late reply to an earlier read must not be mistaken for impedance state.
+        device.rx += p.build_value_frame(2, p.Cmd.READ_FROM_DEVICE, p.Prop.IMPEDANCE_STATUS, 3)
+        state = manager.impedance_update(2, 123456, -250)
+        self.assertEqual(len(device.written), 1)
+        self.assertEqual((device.position_target, device.registers[p.Prop.MOTION_TORQUE]), (123456, -250))
+        self.assertEqual(state, {p.Prop.MULTI_TURN_ENCODER: -70000, p.Prop.IMPEDANCE_JOINT_TORQUE: -1500,
+                                 p.Prop.IMPEDANCE_JOINT_VELOCITY: 42, p.Prop.IMPEDANCE_STATUS: 1})
+        device.silent = True
+        with self.assertRaisesRegex(SerialError, "Impedance update timeout"):
+            manager.impedance_update(2, 0, 0, timeout_s=0.05)
 
     def test_poll_lines_splits_text(self):
         manager, device = self.make()
@@ -268,7 +543,12 @@ class ArmControlTests(unittest.TestCase):
         self.panel.set_driver_status(p.DriverStatus(18.0, 0, 25, 3, False))
         self.assertFalse(self.panel.armed)
         self.assertIn("Error Code: 3   Driver: Disarmed", self.panel.values_label.cget("text"))
-        self.assertIn("25 \u00b0C (placeholder)", self.panel.values_label.cget("text"))
+        self.assertIn("Motor Temp: 25 \u00b0C", self.panel.values_label.cget("text"))
+
+    def test_unavailable_motor_temperature_is_not_displayed_as_a_number(self):
+        self.panel.set_driver_status(p.DriverStatus(24.12, -1.23, p.MOTOR_TEMPERATURE_UNAVAILABLE, 0, False))
+        self.panel.refresh()
+        self.assertIn("Motor Temp: -- \u00b0C", self.panel.values_label.cget("text"))
 
 
 class TorqueCalibrationPanelTests(unittest.TestCase):
@@ -311,6 +591,25 @@ class TorqueCalibrationPanelTests(unittest.TestCase):
 
 
 class AutoRefreshTorqueReadTests(unittest.TestCase):
+    def test_telemetry_requests_pause_while_impedance_streams(self):
+        from piccolo_gui import PiccoloApp
+
+        impedance = SimpleNamespace(tick=Mock(), streaming=True)
+        app = SimpleNamespace(
+            worker=Mock(), _drain_logs=Mock(), torque_calibration=Mock(),
+            jog=SimpleNamespace(impedance=impedance), serial=SimpleNamespace(is_connected=True),
+            _was_connected=True, device_address=lambda: 2, _status_address=2,
+            _poll_busy=True, _last_line_poll=0.0, _poll_driver_status=Mock(), _auto_refresh=Mock(),
+            telemetry_panel=SimpleNamespace(auto_refresh=True, refresh=Mock()),
+            _last_ui_refresh=float("inf"))
+        PiccoloApp._tick_once(app)
+        app._poll_driver_status.assert_not_called()
+        app._auto_refresh.assert_not_called()
+        impedance.streaming = False
+        PiccoloApp._tick_once(app)
+        app._poll_driver_status.assert_called_once()
+        app._auto_refresh.assert_called_once()
+
     def _run_fast_job(self):
         from piccolo_gui import PiccoloApp
 
@@ -429,8 +728,7 @@ class ImpedancePanelTests(unittest.TestCase):
         self.streamer.cycle()
         expected_target, expected_torque = (
             5000 + round(0.5 * 16384 * 16 / (2 * 3.141592653589793)), 250)
-        self.serial.send_command.assert_any_call(1, p.Cmd.MOTION_POS_COMMAND, expected_target)
-        self.serial.send_command.assert_any_call(1, p.Cmd.MOTION_TORQUE_COMMAND, expected_torque)
+        self.serial.impedance_update.assert_called_once_with(1, expected_target, expected_torque)
 
         self.pad.state = self.GamepadState(buttons=frozenset({"B"}))
         self.panel.tick(1.2)
@@ -439,17 +737,39 @@ class ImpedancePanelTests(unittest.TestCase):
         self.assertFalse(self.streamer.running)
         self.serial.set_armed.assert_called_with(1, False)
 
+    def test_compact_mode_probes_before_arming_and_streams_all_gains(self):
+        self.panel.compact_var.set(True)
+        self._start()
+        names = [call[0] for call in self.serial.method_calls]
+        self.assertLess(names.index("check_compact_bridge"), names.index("set_armed"))
+        self.panel.tick(1.1)
+        self.streamer.cycle()
+        self.serial.compact_impedance_update.assert_called_once_with(1, 5000, 0, 5.0, 0.1, 16.0)
+        self.serial.impedance_update.assert_not_called()
+        self.assertEqual(str(self.panel.protocol_toggle["state"]), "disabled")
+
+    def test_compact_out_of_turn_home_is_rejected_before_arming(self):
+        self.panel.compact_var.set(True)
+        self.serial.read_property.return_value = 131072
+        self.panel.start()
+        job, _done, _failed = self.worker.submit.call_args.args
+        with self.assertRaisesRegex(ValueError, "180"):
+            job()
+        self.serial.set_armed.assert_not_called()
+
     def test_streamer_stops_sending_when_ui_setpoint_goes_stale(self):
         self._start()
         self.streamer.cycle()
-        self.assertEqual(self.serial.send_command.call_count, 2)
+        self.assertEqual(self.serial.impedance_update.call_count, 1)
         with patch("panels.time.monotonic", return_value=time.monotonic() + 1.0):
             self.streamer.cycle()
-        self.assertEqual(self.serial.send_command.call_count, 2)
+        self.assertEqual(self.serial.impedance_update.call_count, 1)
 
     def test_watchdog_disarm_read_back_stops_streaming(self):
         self._start()
-        self.serial.read_property.return_value = 3  # IMPEDANCE_STATUS = watchdog disarmed
+        self.serial.impedance_update.return_value = {
+            p.Prop.MULTI_TURN_ENCODER: 5000, p.Prop.IMPEDANCE_JOINT_TORQUE: 0,
+            p.Prop.IMPEDANCE_JOINT_VELOCITY: 0, p.Prop.IMPEDANCE_STATUS: 3}  # watchdog disarmed
         self.streamer.cycle()
         self.panel.tick(1.1)
         self.assertFalse(self.panel.streaming)

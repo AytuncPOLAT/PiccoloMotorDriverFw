@@ -26,8 +26,14 @@ void SystemDataController::TaskThread(void *argument)
 
 	while(1)
 	{
-		if(xQueueReceive(Common::packetQueue, &packet, portMAX_DELAY) == pdTRUE)
+		objectHandle->communication.ProcessCanErrors();
+		if(xQueueReceive(Common::packetQueue, &packet, pdMS_TO_TICKS(1)) == pdTRUE)
 		{
+			if (packet.interface == Common::INTERFACE::CAN_IMPEDANCE)
+			{
+				objectHandle->ProcessImpedanceCanCommand(packet);
+				continue;
+			}
 			switch((Common::CMD_TYPE)packet.frame.canFrame.command)
 			{
 			case Common::CMD_TYPE::READ_FROM_DEVICE:
@@ -70,6 +76,13 @@ void SystemDataController::TaskThread(void *argument)
 				memcpy(&objectHandle->systemData.realtimeData.torque, &packet.frame.canFrame.data[0], sizeof(uint32_t));
 				objectHandle->motorControl.GetImpedanceController().OnMotionCommand(
 					Common::CMD_TYPE::MOTION_TORQUE_COMMAND, objectHandle->systemData.realtimeData.torque);
+				break;
+
+			case Common::CMD_TYPE::IMPEDANCE_COMMAND:
+				memcpy(&objectHandle->systemData.realtimeData.torque, &packet.frame.canFrame.data[0], sizeof(uint32_t));
+				objectHandle->motorControl.GetImpedanceController().OnMotionCommand(
+					Common::CMD_TYPE::MOTION_TORQUE_COMMAND, objectHandle->systemData.realtimeData.torque);
+				objectHandle->ImpedanceStateResponse(packet);
 				break;
 
 			case Common::CMD_TYPE::DRIVER_ARM:
@@ -165,7 +178,22 @@ void SystemDataController::Init()
 		motorControl.SetArmed(false);
 	}
 	taskHandle = xTaskCreate(this->TaskThread, "SystemDataControllerTask", 128 * 4, (void*) this,
-			24, NULL);
+			23, NULL);
+}
+
+void SystemDataController::ProcessImpedanceCanCommand(const Common::CommPacket& packet)
+{
+	ImpedanceControlCommunication::CommandFrame frame = {};
+	memcpy(frame.data(), &packet.frame.canFrame.sourceID, frame.size());
+	auto& controller = motorControl.GetImpedanceController();
+	ImpedanceControlCommunication::Command command = {};
+	if (!ImpedanceControlCommunication::DecodeCommand(frame, controller.CountsPerOutputTurn(), command))
+	{
+		communication.ReportCanReceiveError();
+		return;
+	}
+	controller.OnImpedanceCommand(command);
+	communication.RespondImpedance(controller.GetCommunicationFeedback(), controller.CountsPerOutputTurn());
 }
 
 bool SystemDataController::CheckIfConfigBlank()
@@ -299,6 +327,27 @@ void SystemDataController::WriteGateDriverSetting(Common::PROPERTY property, uin
 	(void)newValue;
 	systemData.realtimeData.gateConfigStatus = Common::GateConfigStatus::UNSUPPORTED;
 #endif
+}
+
+void SystemDataController::ImpedanceStateResponse(Common::CommPacket packet)
+{
+	for (const Common::PROPERTY property : Common::IMPEDANCE_STATE_PROPERTIES)
+	{
+		uint32_t value = 0;
+		if (property == Common::PROPERTY::MULTI_TURN_ENCODER)
+		{
+			memcpy(&value, &systemData.realtimeData.multiTurnEncoder, sizeof(value));
+		}
+		else
+		{
+			motorControl.GetImpedanceController().ReadProperty(property, value);
+		}
+
+		Common::CommPacket response = packet;
+		response.frame.canFrame.registerAddress = static_cast<uint8_t>(property);
+		memcpy(response.frame.canFrame.data, &value, sizeof(value));
+		communication.Respond(response);
+	}
 }
 
 void SystemDataController::DataReadResponse(Common::CommPacket packet)

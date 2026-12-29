@@ -23,8 +23,14 @@ namespace HardwareLayer
 		uint8_t Receive(uint8_t *data, uint32_t size) override;
 		void RegisterOnReceiveCallback(Callback* callBack) override;
 		void* GetInstance() override;
+		void EnableConnectionEvents() { connectionEvents = true; }
+		void ConnectionChanged(bool connected);
+		bool AcceptsInput() const { return !connectionEvents || hostConnected; }
 
 		IUart::Callback* callbackHandle;
+	private:
+		bool connectionEvents = false;
+		bool hostConnected = false;
 	};
 }
 #endif // USB_VIRTUAL_COM_HPP

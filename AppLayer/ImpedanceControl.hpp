@@ -3,6 +3,7 @@
 
 #include <stdint.h>
 #include "SystemData.hpp"
+#include "impedanceControlCommunication.hpp"
 
 namespace AppLayer
 {
@@ -17,6 +18,7 @@ namespace AppLayer
 	 *   MOTION_POS_COMMAND    theta*  [motor encoder counts, same scale as MULTI_TURN_ENCODER]
 	 *   MOTION_SPEED_COMMAND  omega*  [joint mrad/s]
 	 *   MOTION_TORQUE_COMMAND tau_ff  [joint mNm]
+	 *   IMPEDANCE_COMMAND     tau_ff  [joint mNm], answered with IMPEDANCE_STATE_PROPERTIES
 	 *
 	 * Threading: Update()/ApplyConfiguration() run in the motor-control task;
 	 * OnMotionCommand()/WriteProperty()/ReadProperty() run in the system-data task.
@@ -35,6 +37,7 @@ namespace AppLayer
 		explicit ImpedanceController(Common::SystemData& systemDataRef);
 
 		static bool IsImpedanceMode(uint32_t controlMode);
+		static uint32_t CountsPerOutputTurn();
 
 		void ApplyConfiguration();
 
@@ -43,6 +46,8 @@ namespace AppLayer
 		float Update(int32_t multiturnCounts, bool active, bool& requestDisarm);
 
 		void OnMotionCommand(Common::CMD_TYPE command, int32_t value);
+		void OnImpedanceCommand(const ImpedanceControlCommunication::Command& command);
+		ImpedanceControlCommunication::Feedback GetCommunicationFeedback() const;
 		bool WriteProperty(Common::PROPERTY property, uint32_t value);
 		bool ReadProperty(Common::PROPERTY property, uint32_t& value) const;
 
@@ -69,6 +74,8 @@ namespace AppLayer
 		volatile int32_t pendingTargetCounts = 0;
 		volatile int32_t pendingVelocity = 0;
 		volatile int32_t pendingTorque = 0;
+		volatile int32_t pendingKp = 0;
+		volatile int32_t pendingKd = 0;
 		volatile uint32_t pendingFlags = 0;
 		volatile uint32_t commandSequence = 0;
 

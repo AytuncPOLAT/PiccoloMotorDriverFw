@@ -1,6 +1,7 @@
 #include "Communication.hpp"
 #include <cstring>
 #include "SystemData.hpp"
+#include "SystemError.hpp"
 
 // Layer-2 (Comm bridge) communication logic.
 // Handles packets come from Layer-1 (Phy) and redirect to Layer-3 (App) when needed
@@ -39,6 +40,47 @@ void Communication::Init()
 	*/
 }
 
+void Communication::SetSystemError(SystemError& error)
+{
+	systemError = &error;
+}
+
+void Communication::ProcessCanErrors()
+{
+	const Common::ErrorType error = canBus.TakeError();
+	if (error != Common::ErrorType::OK && systemError != nullptr && !systemError->HasError())
+	{
+		systemError->SetError(error);
+	}
+}
+
+void Communication::ReportCanReceiveError()
+{
+	canBus.ReportError(Common::ErrorType::CAN_RECEIVE);
+}
+
+void Communication::RespondImpedance(const ImpedanceControlCommunication::Feedback& feedback,
+									uint32_t countsPerOutputTurn)
+{
+	if (systemData.configurationData.deviceAddress > ImpedanceControlCommunication::MAX_NODE_ID)
+	{
+		canBus.ReportError(Common::ErrorType::CAN_CONFIGURATION);
+		return;
+	}
+	const uint8_t node = static_cast<uint8_t>(systemData.configurationData.deviceAddress);
+	ImpedanceControlCommunication::FeedbackFrame frame = {};
+	if (!ImpedanceControlCommunication::EncodeFeedback(node, feedback, countsPerOutputTurn, frame))
+	{
+		canBus.ReportError(Common::ErrorType::CAN_CONFIGURATION);
+		return;
+	}
+	if (canBus.AddMessageToTxQueue(ImpedanceControlCommunication::FEEDBACK_ID_BASE + node,
+								  frame.data(), static_cast<uint8_t>(frame.size())))
+	{
+		userInterface.CanBusTxActivity();
+	}
+}
+
 void Communication::TaskThread(void *argument)
 {
 	Communication *objectHandle = static_cast<Communication*>(argument);
@@ -66,11 +108,35 @@ void Communication::OnRs485Receive(uint8_t *Buf, uint32_t Len)
 
 void Communication::OnCanReceive(uint8_t* Buf, uint32_t Len)
 {
-	Common::CommPacket packet;
-
-	packet.interface = Common::INTERFACE::CAN;
-
+	Common::CommPacket packet = {};
+	BaseType_t xHigherPriorityTaskWoken = pdFALSE;
+	if (Len != ImpedanceControlCommunication::CommandFrame{}.size())
+	{
+		canBus.ReportError(Common::ErrorType::CAN_RECEIVE);
+		return;
+	}
+	packet.frame.canFrame.messageID = static_cast<uint8_t>(systemData.configurationData.deviceAddress);
 	memcpy(&packet.frame.canFrame.sourceID, Buf, Len);
+
+	if ((canBus.RxHeader.Identifier & 0x700U) == ImpedanceControlCommunication::COMMAND_ID_BASE)
+	{
+		if (canBus.RxHeader.Identifier !=
+			ImpedanceControlCommunication::COMMAND_ID_BASE + systemData.configurationData.deviceAddress)
+		{
+			canBus.ReportError(Common::ErrorType::CAN_RECEIVE);
+			return;
+		}
+		packet.interface = Common::INTERFACE::CAN_IMPEDANCE;
+		if (Common::packetQueue == nullptr ||
+			xQueueSendToBackFromISR(Common::packetQueue, &packet, &xHigherPriorityTaskWoken) != pdTRUE)
+		{
+			canBus.ReportError(Common::ErrorType::CAN_RX_OVERFLOW);
+		}
+		userInterface.CanBusRxActivity();
+		portYIELD_FROM_ISR(xHigherPriorityTaskWoken);
+		return;
+	}
+	packet.interface = Common::INTERFACE::CAN;
 
 	if(packet.frame.canFrame.flags == 0x02) // Redirected packet
 	{
@@ -90,13 +156,17 @@ void Communication::OnCanReceive(uint8_t* Buf, uint32_t Len)
 		}
 		else
 		{
-			BaseType_t xHigherPriorityTaskWoken = pdFALSE;
-			xQueueSendToBackFromISR(Common::packetQueue, &packet, &xHigherPriorityTaskWoken);
+			if (Common::packetQueue == nullptr ||
+				xQueueSendToBackFromISR(Common::packetQueue, &packet, &xHigherPriorityTaskWoken) != pdTRUE)
+			{
+				canBus.ReportError(Common::ErrorType::CAN_RX_OVERFLOW);
+			}
 			userInterface.CommActivity();
 		}
 	}
 
 	userInterface.CanBusRxActivity();
+	portYIELD_FROM_ISR(xHigherPriorityTaskWoken);
 }
 
 void Communication::ProcessStream(FrameAssembler& assembler, const uint8_t *Buf, uint32_t Len)
@@ -144,7 +214,11 @@ void Communication::ProcessFrame(const Common::SerialFrame& frame, BaseType_t& x
 		}
 		else
 		{
-			xQueueSendToBackFromISR(Common::packetQueue, &packet, &xHigherPriorityTaskWoken);
+			if (Common::packetQueue == nullptr ||
+				xQueueSendToBackFromISR(Common::packetQueue, &packet, &xHigherPriorityTaskWoken) != pdTRUE)
+			{
+				canBus.ReportError(Common::ErrorType::CAN_RX_OVERFLOW);
+			}
 
 			userInterface.CommActivity();
 		}
@@ -202,8 +276,10 @@ void Communication::SendPingResponse(Common::CommPacket packet)
 		packet.frame.canFrame.messageID = packet.frame.canFrame.sourceID; //Swap the source address with target address (msgID)
 		packet.frame.canFrame.sourceID = systemData.configurationData.deviceAddress;
 
-		canBus.AddMessageToTxQueue(packet.frame.canFrame.messageID, (uint8_t*)&packet.frame.canFrame.sourceID);
-		userInterface.CanBusTxActivity();
+		if (canBus.AddMessageToTxQueue(packet.frame.canFrame.messageID, &packet.frame.canFrame.sourceID))
+		{
+			userInterface.CanBusTxActivity();
+		}
 		return;
 	}
 
@@ -227,8 +303,10 @@ void Communication::Respond(Common::CommPacket packet)
 		packet.frame.canFrame.flags = 0x02; // Mark return path;
 		packet.frame.canFrame.messageID = packet.frame.canFrame.sourceID; //Swap the source address with target address (msgID)
 		packet.frame.canFrame.sourceID = systemData.configurationData.deviceAddress;
-		canBus.AddMessageToTxQueue(packet.frame.canFrame.messageID, (uint8_t*)&packet.frame.canFrame.sourceID);
-		userInterface.CanBusTxActivity();
+		if (canBus.AddMessageToTxQueue(packet.frame.canFrame.messageID, &packet.frame.canFrame.sourceID))
+		{
+			userInterface.CanBusTxActivity();
+		}
 	}
 
 	else

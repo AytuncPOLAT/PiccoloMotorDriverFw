@@ -88,9 +88,26 @@ void UsbVirtualCom::RegisterOnReceiveCallback(Common::IUart::Callback* callback)
 	callbackHandle = callback;
 }
 
+void UsbVirtualCom::ConnectionChanged(bool connected)
+{
+	if (hostConnected == connected) return;
+	hostConnected = connected;
+	if (!connectionEvents) return;
+	const uint32_t primask = __get_PRIMASK();
+	__disable_irq();
+	txHead = txTail = 0;
+	if (callbackHandle != nullptr) callbackHandle->OnConnectionChanged(connected);
+	__set_PRIMASK(primask);
+}
+
+void USB_CDC_ConnectionChanged(uint8_t connected)
+{
+	if (global_usbComPtr != nullptr) global_usbComPtr->ConnectionChanged(connected != 0U);
+}
+
 void USB_CDC_RxHandler(uint8_t *Buf, uint32_t Len)
 {
-	if(global_usbComPtr->callbackHandle != nullptr)
+	if(global_usbComPtr->callbackHandle != nullptr && global_usbComPtr->AcceptsInput())
 	{
 		global_usbComPtr->callbackHandle->OnReceiveCallback(Buf, Len, global_usbComPtr);
 	}

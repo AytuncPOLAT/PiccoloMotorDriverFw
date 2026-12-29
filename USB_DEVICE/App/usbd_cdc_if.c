@@ -169,6 +169,7 @@ static int8_t CDC_Init_HS(void)
 static int8_t CDC_DeInit_HS(void)
 {
 	/* USER CODE BEGIN 9 */
+	USB_CDC_ConnectionChanged(0);
 	return (USBD_OK);
 	/* USER CODE END 9 */
 }
@@ -231,7 +232,7 @@ static int8_t CDC_Control_HS(uint8_t cmd, uint8_t *pbuf, uint16_t length)
 		break;
 
 	case CDC_SET_CONTROL_LINE_STATE:
-
+		USB_CDC_ConnectionChanged((((USBD_SetupReqTypedef*) pbuf)->wValue & 1U) != 0U);
 		break;
 
 	case CDC_SEND_BREAK:

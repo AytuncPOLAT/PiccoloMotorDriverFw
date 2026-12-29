@@ -25,6 +25,14 @@
             }
         },
         {
+            "name": "Release-PiccoloZero-Bridge",
+            "inherits": "Release",
+            "cacheVariables": {
+                "BOARD": "PiccoloZero",
+                "BRIDGE_ONLY": "ON"
+            }
+        },
+        {
             "name": "Release-Piccolo2",
             "inherits": "Release",
             "cacheVariables": {
@@ -40,6 +48,10 @@
         {
             "name": "Release",
             "configurePreset": "Release"
+        },
+        {
+            "name": "Release-PiccoloZero-Bridge",
+            "configurePreset": "Release-PiccoloZero-Bridge"
         },
         {
             "name": "Release-Piccolo2",

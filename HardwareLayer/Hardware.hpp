@@ -35,9 +35,6 @@ public:
 	HardwareLayer::Rs485 rs485;
 	HardwareLayer::FdCanDriver fdcan;
 
-private:
-	void SystemClockConfig();
-	void PeriphCommonClockConfig();
 };
 
 #endif // HARDWARE_HPP

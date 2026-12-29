@@ -129,7 +129,7 @@ class ConnectionPanel(CollapsiblePanel):
             self.ctx.log("Connect failed: %s" % exc)
             self.update_status()
 
-        self.ctx.worker.submit(lambda: serial.connect(port, baud), done, failed)
+        self.ctx.worker.submit(lambda: serial.connect(port, baud, detect_bridge=True), done, failed)
 
     def ping(self):
         if not self.ctx.serial.is_connected:
@@ -229,7 +229,6 @@ class JogPanel(CollapsiblePanel):
 
 ENCODER_COUNTS_PER_REV = 16384
 IMPEDANCE_STREAM_INTERVAL_S = 0.02
-IMPEDANCE_READ_EVERY = 5
 IMPEDANCE_GAIN_WRITE_INTERVAL_S = 0.2
 IMPEDANCE_GAIN_RAMP_TIME_S = 2.0
 # The streamer stops sending when the UI has not refreshed the setpoint for this long,
@@ -262,11 +261,10 @@ class ImpedanceStreamer:
     the latest setpoint and gain writes; results are collected with `drain()`.
     """
 
-    def __init__(self, serial, period_s=IMPEDANCE_STREAM_INTERVAL_S, read_every=IMPEDANCE_READ_EVERY,
+    def __init__(self, serial, period_s=IMPEDANCE_STREAM_INTERVAL_S,
                  max_setpoint_age_s=IMPEDANCE_SETPOINT_MAX_AGE_S, threaded=True):
         self._serial = serial
         self._period_s = period_s
-        self._read_every = read_every
         self._max_setpoint_age_s = max_setpoint_age_s
         self._threaded = threaded
         self._lock = threading.Lock()
@@ -276,7 +274,7 @@ class ImpedanceStreamer:
         self._setpoint = (0, 0)
         self._setpoint_time = 0.0
         self._writes = []
-        self._count = 0
+        self._compact = None
 
     @property
     def running(self) -> bool:
@@ -289,7 +287,6 @@ class ImpedanceStreamer:
             self._setpoint = (target, torque)
             self._setpoint_time = time.monotonic()
             self._writes = []
-            self._count = 0
         # Each run owns its stop event, so a quick stop/start never revives the old thread.
         self._stop_event = threading.Event()
         if self._threaded:
@@ -310,6 +307,11 @@ class ImpedanceStreamer:
         with self._lock:
             self._writes.extend(writes)
 
+    def configure_compact(self, settings=None):
+        """settings: (Kp Nm/rad, Kd Nm*s/rad, firmware gearbox ratio), or None for legacy."""
+        with self._lock:
+            self._compact = settings
+
     def drain(self):
         """Return (kind, payload) tuples produced since the last call; kind is "values" or "error"."""
         items = []
@@ -326,19 +328,18 @@ class ImpedanceStreamer:
             address = self._address
             target, torque = self._setpoint
             writes, self._writes = self._writes, []
-            read_back = self._count % self._read_every == 0
-            self._count += 1
+            compact = self._compact
         serial = self._serial
         try:
             for prop, value in writes:
                 serial.write_property(address, prop, value)
-            serial.send_command(address, p.Cmd.MOTION_POS_COMMAND, target)
-            serial.send_command(address, p.Cmd.MOTION_TORQUE_COMMAND, torque)
-            if read_back:
-                self._results.put(("values", {
-                    prop: serial.read_property(address, prop)
-                    for prop in (p.Prop.MULTI_TURN_ENCODER, p.Prop.IMPEDANCE_JOINT_TORQUE,
-                                 p.Prop.IMPEDANCE_JOINT_VELOCITY, p.Prop.IMPEDANCE_STATUS)}))
+            # One round trip: position + torque out, controller state back.
+            if compact is None:
+                values = serial.impedance_update(address, target, torque)
+            else:
+                kp, kd, gear_ratio = compact
+                values = serial.compact_impedance_update(address, target, torque, kp, kd, gear_ratio)
+            self._results.put(("values", values))
         except Exception as exc:  # reported to the UI; streaming continues
             self._results.put(("error", exc))
 
@@ -392,6 +393,7 @@ class ImpedancePanel(ttk.Frame):
         self._value_labels = {}
         self.gear_var = tk.DoubleVar(value=16.0)
         self.watchdog_var = tk.IntVar(value=200)
+        self.compact_var = tk.BooleanVar(value=False)
 
         buttons = ttk.Frame(self)
         buttons.pack(fill="x")
@@ -418,11 +420,16 @@ class ImpedancePanel(ttk.Frame):
         extra = ttk.Frame(self)
         extra.pack(fill="x", pady=2)
         ttk.Label(extra, text="Gear ratio").pack(side="left")
-        ttk.Spinbox(extra, from_=1, to=200, increment=1, textvariable=self.gear_var, width=5).pack(side="left",
-                                                                                                    padx=(2, 10))
+        self.gear_spin = ttk.Spinbox(extra, from_=1, to=200, increment=1, textvariable=self.gear_var, width=5)
+        self.gear_spin.pack(side="left", padx=(2, 10))
         ttk.Label(extra, text="Watchdog (ms)").pack(side="left")
         ttk.Spinbox(extra, from_=0, to=10000, increment=50, textvariable=self.watchdog_var, width=6,
                     command=self._mark_gains_dirty).pack(side="left", padx=2)
+        self.protocol_toggle = ttk.Checkbutton(self, text="Compact CAN via PiccoloZero bridge (one centered turn)",
+                                               variable=self.compact_var)
+        self.protocol_toggle.pack(anchor="w")
+        ttk.Label(self, text="Compact: gear ratio must match motor firmware; targets outside +/-180 deg are rejected.",
+                  foreground="#555").pack(anchor="w")
 
         view = ttk.Frame(self)
         view.pack(fill="x", pady=(2, 0))
@@ -496,14 +503,20 @@ class ImpedancePanel(ttk.Frame):
             return
         address = self.ctx.device_address()
         writes = self._gain_writes()
+        compact = self.compact_var.get()
+        settings = (self._value("kp"), self._value("kd"), self._gear_ratio()) if compact else None
         self._busy = True
         self._gains_dirty = False
 
         def job():
+            if compact:
+                serial.check_compact_bridge()
             for prop, value in writes:
                 serial.write_property(address, prop, value)
             serial.write_property(address, p.Prop.DEV_CONTROL_MODE, int(p.ControllerType.IMPEDANCE))
             home = serial.read_property(address, p.Prop.MULTI_TURN_ENCODER)
+            if compact:
+                p.build_compact_command(home, 0.0, settings[0], settings[1], 0.0, settings[2])
             serial.set_armed(address, True)
             return home
 
@@ -512,6 +525,7 @@ class ImpedancePanel(ttk.Frame):
             self.home = home
             self.measured = {p.Prop.MULTI_TURN_ENCODER: home}
             self.streaming = True
+            self.streamer.configure_compact(settings)
             self.streamer.start(address, home)
             self._sync_arm_indicator(address, True)
             self.ctx.log("TX > Impedance started (mode 7, armed), home = %d" % home)
@@ -600,15 +614,24 @@ class ImpedancePanel(ttk.Frame):
         target, torque = impedance_setpoint(self._stick[0], self._stick[1], self.home,
                                             self._value("position_range"), self._value("torque_range"),
                                             self._gear_ratio())
+        if self.compact_var.get():
+            self.streamer.configure_compact((self._value("kp"), self._value("kd"), self._gear_ratio()))
         self.streamer.set_setpoint(target, torque)
         if self._gains_dirty and now - self._last_gain_write >= IMPEDANCE_GAIN_WRITE_INTERVAL_S:
             self._last_gain_write = now
             self._gains_dirty = False
-            self.streamer.queue_writes(self._gain_writes())
+            writes = self._gain_writes()
+            if self.compact_var.get():
+                writes = [(prop, value) for prop, value in writes
+                          if prop not in (p.Prop.IMPEDANCE_KP, p.Prop.IMPEDANCE_KD)]
+            self.streamer.queue_writes(writes)
 
         for kind, payload in self.streamer.drain():
             if kind == "error":
                 self.ctx.log("Impedance stream failed: %s" % payload)
+                if self.compact_var.get():
+                    self.stop()
+                    break
                 continue
             self.measured = payload
             if payload.get(p.Prop.IMPEDANCE_STATUS) == 3 and self.streaming:
@@ -644,6 +667,9 @@ class ImpedancePanel(ttk.Frame):
     # -- drawing ------------------------------------------------------------
 
     def _redraw(self, state=None):
+        locked = self.streaming or self._busy
+        self.protocol_toggle.configure(state="disabled" if locked else "normal")
+        self.gear_spin.configure(state="disabled" if locked else "normal")
         if self.streaming:
             self.state_label.configure(text="Streaming", foreground="#007000")
         else:
@@ -1739,11 +1765,13 @@ class TelemetryPanel(CollapsiblePanel):
         status = self.driver_status
         voltage = "%.2f" % status.bus_voltage if status is not None else "--"
         current = "%.2f" % status.motor_current if status is not None else "--"
-        temperature = "%d" % status.motor_temperature if status is not None else "--"
+        temperature = "--"
+        if status is not None and status.motor_temperature != p.MOTOR_TEMPERATURE_UNAVAILABLE:
+            temperature = "%d" % status.motor_temperature
         error = str(status.error_code) if status is not None else "--"
         arm_state = {True: "Armed", False: "Disarmed", None: "Unknown"}[self.armed]
         self.values_label.configure(
-            text="Bus Voltage: %s V   Motor Current: %s A   Motor Temp: %s \u00b0C (placeholder)   "
+            text="Bus Voltage: %s V   Motor Current: %s A   Motor Temp: %s \u00b0C   "
                  "Error Code: %s   Driver: %s\nPWM: %s %%   Driver Temp: %s \u00b0C"
                  % (voltage, current, temperature, error, arm_state,
                     fmt("pwm_percent", "%.1f"), fmt("driver_temp", "%.1f")))

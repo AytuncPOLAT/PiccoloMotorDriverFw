@@ -1,15 +1,21 @@
 """Piccolo serial protocol definitions, mirrored from AppLayer/Common/SystemData.hpp."""
 
 import struct
+import math
 from dataclasses import dataclass
 from enum import IntEnum
 
 FLASH_MAGIC_NUM = 0xBEEFBEEF
 MOTOR_POLES = 7
+MOTOR_TEMPERATURE_UNAVAILABLE = -(1 << 31)
 COGGING_MAP_SIZE = 4096
 COGGING_MAP_CHUNK_SAMPLES = 64
 COGGING_MAP_CHUNK_MARKER = 0xC7
 HOST_SOURCE_ID = 1
+BRIDGE_NODE_ID = 254
+LEGACY_IMPEDANCE = "Legacy"
+COMPACT_IMPEDANCE = "Compact (PiccoloZero bridge)"
+IMPEDANCE_PROTOCOLS = (LEGACY_IMPEDANCE, COMPACT_IMPEDANCE)
 
 
 class Cmd(IntEnum):
@@ -27,6 +33,7 @@ class Cmd(IntEnum):
     MOTION_POS_COMMAND = 11
     MOTION_SPEED_COMMAND = 12
     MOTION_TORQUE_COMMAND = 13
+    IMPEDANCE_COMMAND = 14  # payload: feedforward torque; replied with IMPEDANCE_STATE_PROPS frames
 
 
 class Prop(IntEnum):
@@ -90,6 +97,11 @@ class Prop(IntEnum):
     MOTOR_TEMPERATURE = 58
     ERROR_CODE = 59
     IS_ARMED = 60
+
+
+# Replied, in this order, to every Cmd.IMPEDANCE_COMMAND (Common::IMPEDANCE_STATE_PROPERTIES).
+IMPEDANCE_STATE_PROPS = (Prop.MULTI_TURN_ENCODER, Prop.IMPEDANCE_JOINT_TORQUE,
+                         Prop.IMPEDANCE_JOINT_VELOCITY, Prop.IMPEDANCE_STATUS)
 
 
 @dataclass(frozen=True)
@@ -208,6 +220,190 @@ def find_frame(buffer: bytes, predicate):
         if frame is not None and predicate(frame):
             return frame
     return None
+
+
+def find_frames(buffer: bytes, predicate):
+    """Return every CRC-valid frame in `buffer` satisfying `predicate`, in arrival order."""
+    frames = []
+    offset = 0
+    while offset + SERIAL_FRAME_SIZE <= len(buffer):
+        frame = parse_frame(buffer[offset:offset + SERIAL_FRAME_SIZE])
+        if frame is None:
+            offset += 1
+            continue
+        if predicate(frame):
+            frames.append(frame)
+        offset += SERIAL_FRAME_SIZE
+    return frames
+
+
+_BRIDGE_BODY = struct.Struct("<2sBBH8s")
+BRIDGE_FRAME_SIZE = _BRIDGE_BODY.size + 2
+BRIDGE_MAGIC = b"\xc9\x5a"
+BRIDGE_ERROR = 0x7F
+CAN_ERROR_NAMES = {
+    8: "CAN configuration failure", 9: "CAN transmit/reply timeout",
+    10: "CAN receive failure", 11: "CAN receive queue overflow", 12: "CAN bus-off",
+}
+
+
+@dataclass(frozen=True)
+class BridgeFrame:
+    kind: int
+    node: int
+    sequence: int
+    data: bytes
+
+
+def build_bridge_frame(kind: int, node: int, sequence: int, data: bytes = b"") -> bytes:
+    if not 0 <= node <= 255 or not 0 <= sequence <= 65535 or len(data) > 8:
+        raise ValueError("Invalid bridge address, sequence or payload length.")
+    body = _BRIDGE_BODY.pack(BRIDGE_MAGIC, kind, node, sequence, data.ljust(8, b"\0"))
+    return body + struct.pack("<H", crc16(body))
+
+
+def find_bridge_frame(buffer: bytes, predicate):
+    offset = 0
+    while True:
+        offset = buffer.find(BRIDGE_MAGIC, offset)
+        if offset < 0 or offset + BRIDGE_FRAME_SIZE > len(buffer):
+            return None
+        raw = buffer[offset:offset + BRIDGE_FRAME_SIZE]
+        if crc16(raw[:-2]) == struct.unpack("<H", raw[-2:])[0]:
+            _magic, kind, node, sequence, data = _BRIDGE_BODY.unpack(raw[:-2])
+            frame = BridgeFrame(kind, node, sequence, data)
+            if predicate(frame):
+                return frame
+        offset += 1
+
+
+RAW_MAGIC = b"\xc9\x5b"
+RAW_MAX_PAYLOAD = 80
+CAN_LENGTHS = (0, 1, 2, 3, 4, 5, 6, 7, 8, 12, 16, 20, 24, 32, 48, 64)
+BRIDGE_REQUEST_ERRORS = {1: "unsupported USB protocol version", 2: "unsupported operation",
+                         3: "invalid request", 4: "CAN channel state does not allow this operation"}
+
+
+@dataclass(frozen=True)
+class RawBridgePacket:
+    kind: int
+    sequence: int
+    data: bytes
+
+
+@dataclass(frozen=True)
+class CanFrame:
+    identifier: int
+    flags: int
+    length: int
+    data: bytes
+
+
+def build_raw_packet(kind: int, sequence: int, data: bytes = b"") -> bytes:
+    if not 0 <= kind <= 255 or not 0 <= sequence <= 65535 or len(data) > RAW_MAX_PAYLOAD:
+        raise ValueError("Invalid raw bridge packet.")
+    body = struct.pack("<2sBBHH", RAW_MAGIC, 2, kind, sequence, len(data)) + data
+    return body + struct.pack("<H", crc16(body))
+
+
+def pop_raw_packets(buffer: bytearray) -> list[RawBridgePacket]:
+    """Consume complete packets, preserving partial packets and resynchronizing on bad CRC/length."""
+    packets = []
+    while len(buffer) >= 2:
+        if buffer[:2] != RAW_MAGIC:
+            del buffer[0]
+            continue
+        if len(buffer) < 8:
+            break
+        length = struct.unpack_from("<H", buffer, 6)[0]
+        if length > RAW_MAX_PAYLOAD:
+            del buffer[0]
+            continue
+        size = length + 10
+        if len(buffer) < size:
+            break
+        if crc16(buffer[:size - 2]) != struct.unpack_from("<H", buffer, size - 2)[0]:
+            del buffer[0]
+            continue
+        if buffer[2] != 2:
+            raise ValueError("Unsupported raw bridge USB version %d." % buffer[2])
+        packets.append(RawBridgePacket(buffer[3], struct.unpack_from("<H", buffer, 4)[0],
+                                       bytes(buffer[8:size - 2])))
+        del buffer[:size]
+    return packets
+
+
+def build_can_payload(identifier: int, data: bytes = b"", flags: int = 0, length=None) -> bytes:
+    """Flags: extended=1, RTR=2, FD=4, BRS=8. RTR carries a requested DLC but no data."""
+    length = len(data) if length is None else length
+    if (not 0 <= flags <= 15 or not 0 <= identifier <= (0x1FFFFFFF if flags & 1 else 0x7FF)
+            or length not in CAN_LENGTHS or (not flags & 4 and length > 8)
+            or (flags & 8 and not flags & 4) or (flags & 2 and flags & 4)
+            or len(data) != (0 if flags & 2 else length)):
+        raise ValueError("Invalid CAN identifier, flags, length or payload.")
+    return struct.pack("<IBB", identifier, flags, length) + data
+
+
+def decode_can_payload(payload: bytes) -> CanFrame:
+    if len(payload) < 6:
+        raise ValueError("Truncated CAN receive packet.")
+    identifier, flags, length = struct.unpack_from("<IBB", payload)
+    if flags & ~31:
+        raise ValueError("Unsupported CAN receive flags.")
+    data = payload[6:]
+    build_can_payload(identifier, data, flags & 15, length)
+    return CanFrame(identifier, flags, length, data)
+
+
+def _round_away(value: float) -> int:
+    return int(math.floor(value + 0.5) if value >= 0 else math.ceil(value - 0.5))
+
+
+def counts_per_output_turn(gear_ratio: float) -> int:
+    counts = 16384 * float(gear_ratio)
+    if not math.isfinite(counts) or not counts.is_integer() or not 1 <= counts <= 0x7FFFFFFF:
+        raise ValueError("Gear ratio must produce a positive integral output-turn count matching firmware.")
+    return int(counts)
+
+
+def _encode_range(value: float, minimum: float, maximum: float) -> int:
+    if not math.isfinite(value) or not minimum <= value <= maximum:
+        raise ValueError("Compact value %s is outside [%s, %s]." % (value, minimum, maximum))
+    return _round_away((value - minimum) * 4095 / (maximum - minimum))
+
+
+def build_compact_command(target_counts: int, velocity_rad_s: float, kp: float,
+                          kd: float, torque_nm: float, gear_ratio: float) -> bytes:
+    """Firmware compact command; reject unrepresentable targets instead of wrapping a motion command."""
+    counts = counts_per_output_turn(gear_ratio)
+    if not math.isfinite(target_counts) or not -counts / 2 <= target_counts < counts / 2:
+        raise ValueError("Compact target must be within -180 to below +180 output degrees of encoder zero.")
+    position = _round_away(target_counts * 65536 / counts) + 32768
+    position = max(0, min(65535, position))
+    velocity = _encode_range(float(velocity_rad_s), -45.0, 45.0)
+    p_gain = _encode_range(float(kp), 0.0, 500.0)
+    d_gain = _encode_range(float(kd), 0.0, 5.0)
+    torque = _encode_range(float(torque_nm), -18.0, 18.0)
+    data = bytes((position >> 8, position & 255, velocity >> 4,
+                  ((velocity & 15) << 4) | (p_gain >> 8), p_gain & 255,
+                  d_gain >> 4, ((d_gain & 15) << 4) | (torque >> 8), torque & 255))
+    if data[:7] == b"\xff" * 7 and data[7] in (0xFC, 0xFD, 0xFE):
+        raise ValueError("Command encodes a reserved MIT special packet.")
+    return data
+
+
+def decode_compact_feedback(data: bytes, node: int, gear_ratio: float) -> dict:
+    if len(data) != 6 or data[0] != node:
+        raise ValueError("Invalid compact feedback length or motor address.")
+    counts = counts_per_output_turn(gear_ratio)
+    position = (data[1] << 8) | data[2]
+    velocity = (data[3] << 4) | (data[4] >> 4)
+    torque = ((data[4] & 15) << 8) | data[5]
+    return {
+        Prop.MULTI_TURN_ENCODER: _round_away((position - 32768) * counts / 65536),
+        Prop.IMPEDANCE_JOINT_VELOCITY: _round_away((2 * velocity - 4095) * 45000 / 4095),
+        Prop.IMPEDANCE_JOINT_TORQUE: _round_away((2 * torque - 4095) * 18000 / 4095),
+    }
 
 
 def build_cogging_chunk(device_address: int, first_index: int, samples) -> bytes:

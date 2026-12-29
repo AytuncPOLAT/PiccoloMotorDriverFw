@@ -14,6 +14,7 @@ namespace Common
 		struct Callback
 		{
 			virtual void OnReceiveCallback(uint8_t *Buf, uint32_t Len, void* instance) = 0;
+			virtual void OnConnectionChanged(bool) {}
 		};
         virtual void RegisterOnReceiveCallback(Callback* callBack) = 0;
         virtual void* GetInstance() = 0;

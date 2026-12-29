@@ -80,7 +80,8 @@ int main(void)
 	app.telemetry.Init();
 	app.communication.Init();
 
-	hardware.fdcan.SetSingleFilter(app.systemData.configurationData.deviceAddress);
+	hardware.fdcan.SetFilters(app.systemData.configurationData.deviceAddress,
+		AppLayer::ImpedanceControlCommunication::COMMAND_ID_BASE + app.systemData.configurationData.deviceAddress);
 
 	osKernelStart();
 	while (1)
@@ -94,13 +95,22 @@ void StartDefaultTask(void *argument)
 
 	app->userInterface.SetUiState(UiState::Warning);
 
+	app->hwPtr.fdcan.Start();
 	app->hwPtr.adc.Start();
 
 	app->powerSupply.Init();
 
+	const uint32_t temperaturePeriodTicks = osKernelGetTickFreq();
+	uint32_t lastTemperatureTick = osKernelGetTickCount();
 	for (;;)
 	{
 		app->powerSupply.Update();
+		const uint32_t elapsed = osKernelGetTickCount() - lastTemperatureTick;
+		if (elapsed >= temperaturePeriodTicks)
+		{
+			lastTemperatureTick += elapsed - elapsed % temperaturePeriodTicks;
+			app->temperatureMonitor.Update(app->analogProcessor.GetExtAnalog(0));
+		}
 		osDelay(10);
 	}
 }

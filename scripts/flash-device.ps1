@@ -25,7 +25,7 @@ $flashStart = [UInt64]0x08000000
 $flashLimit = [UInt64]0x08020000
 $configStart = [UInt64]0x080E0000
 $configSize = [UInt64]0x20000
-$firmwarePath = (Resolve-Path -LiteralPath $Firmware).Path
+$firmwarePath = (Resolve-Path -LiteralPath $Firmware).ProviderPath
 
 $objdump = Get-Command arm-none-eabi-objdump.exe -ErrorAction Stop
 $objcopy = Get-Command arm-none-eabi-objcopy.exe -ErrorAction Stop
